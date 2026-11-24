@@ -2,8 +2,8 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { getState, setState, deleteState, listStates } from './stateManager';
 import { acquireLock, releaseLock, getLockInfo } from './lockManager';
-import { projectAuth, combinedAuth } from './authMiddleware';
-import userManager, { listUsers, addUser, updateUser, deleteUser } from './userManager';
+import { projectAuth, combinedAuth, requireBootstrapToken } from './authMiddleware';
+import { listUsers, addUser, updateUser, deleteUser, initAdminUser } from './userManager';
 import { getConfig, setConfig } from './configManager';
 import { Env, AuthContext } from './types';
 import { logger } from './logger';
@@ -158,10 +158,8 @@ backupGroup.get('/backup/users', async (c) => await createUsersBackupZip(c.env))
 
 app.route('/api/v1', backupGroup);
 
-// Initial admin user creation route
-app.post('/config/init', combinedAuth, async (c) => {
-	await userManager.fetch(c.req.raw, c.env);
-});
+// Initial admin user creation route. Only the deployment owner's Bearer AUTH_TOKEN may call it.
+app.post('/config/init', requireBootstrapToken, initAdminUser);
 
 import { ExportedHandler } from '@cloudflare/workers-types';
 

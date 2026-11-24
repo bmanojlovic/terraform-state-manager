@@ -151,6 +151,19 @@ describe('A. Authentication basics', () => {
 		const response = await call('GET', '/api/v1/states/alpha/terraform.tfstate', { auth: 'Token xyz' });
 		expect(response.status).toBe(401);
 	});
+
+	it('A6: an empty Bearer token never matches, even when AUTH_TOKEN is unset or empty', async () => {
+		// 'Bearer  x' (two spaces) splits into an empty token.
+		for (const secret of ['', undefined]) {
+			for (const header of ['Bearer ', 'Bearer  x']) {
+				const request = new Request(`${BASE_URL}/api/v1/states/beta/terraform.tfstate`, {
+					headers: { Authorization: header },
+				});
+				const response = await fetchWorker(request, { ...env, AUTH_TOKEN: secret } as unknown as Env, EXECUTION_CTX);
+				expect.soft(response.status, `AUTH_TOKEN=${JSON.stringify(secret)} header=${JSON.stringify(header)}`).toBe(401);
+			}
+		}
+	});
 });
 
 describe('B. State routes, own project (positive controls)', () => {
@@ -393,6 +406,77 @@ describe('E. Initial admin creation', () => {
 		const mallory = await rowFor('auth', 'username', 'mallory');
 		expect(mallory).not.toBeNull();
 		expect(mallory?.role).toBe('admin');
+	});
+
+	it('E4: an admin Basic user cannot create the initial admin user', async () => {
+		const response = await call('POST', '/config/init', {
+			auth: basic('root', 'root-pw'),
+			body: initBody,
+		});
+		expect.soft(response.status).toBe(403);
+		expect.soft(await rowFor('auth', 'username', 'mallory')).toBeNull();
+	});
+
+	it('E5: an existing username is rejected with 409 and keeps its password', async () => {
+		const response = await call('POST', '/config/init', {
+			auth: bearer(ADMIN_TOKEN),
+			body: { username: 'root', password: 'other' },
+		});
+		expect.soft(response.status).toBe(409);
+
+		const withOldPassword = await call('GET', '/api/v1/users', { auth: basic('root', 'root-pw') });
+		expect.soft(withOldPassword.status).toBe(200);
+
+		const withAttemptedPassword = await call('GET', '/api/v1/users', { auth: basic('root', 'other') });
+		expect.soft(withAttemptedPassword.status).toBe(401);
+	});
+
+	it('E6: a missing or empty password is rejected with 400', async () => {
+		const missing = await call('POST', '/config/init', {
+			auth: bearer(ADMIN_TOKEN),
+			body: { username: 'mallory' },
+		});
+		expect.soft(missing.status).toBe(400);
+		expect.soft(await rowFor('auth', 'username', 'mallory')).toBeNull();
+
+		const empty = await call('POST', '/config/init', {
+			auth: bearer(ADMIN_TOKEN),
+			body: { username: 'mallory', password: '' },
+		});
+		expect.soft(empty.status).toBe(400);
+		expect.soft(await rowFor('auth', 'username', 'mallory')).toBeNull();
+	});
+
+	it('E7: a non-JSON body is rejected with 400 and creates no user', async () => {
+		const response = await call('POST', '/config/init', {
+			auth: bearer(ADMIN_TOKEN),
+			body: 'not json',
+		});
+		expect.soft(response.status).toBe(400);
+		expect.soft(await rowFor('auth', 'username', 'mallory')).toBeNull();
+	});
+
+	it('E8: an invalid Bearer token cannot create the initial admin user', async () => {
+		const response = await call('POST', '/config/init', {
+			auth: bearer('wrong-token'),
+			body: initBody,
+		});
+		expect.soft(response.status).toBe(401);
+		expect.soft(await rowFor('auth', 'username', 'mallory')).toBeNull();
+	});
+
+	it('E9: the created admin can authenticate with Basic auth and read any project state', async () => {
+		const created = await call('POST', '/config/init', {
+			auth: bearer(ADMIN_TOKEN),
+			body: initBody,
+		});
+		expect.soft(created.status).toBe(201);
+
+		const response = await call('GET', '/api/v1/states/beta/terraform.tfstate', {
+			auth: basic('mallory', 'pw'),
+		});
+		expect.soft(response.status).toBe(200);
+		expect.soft(await response.text()).toBe(STATE_BETA);
 	});
 });
 

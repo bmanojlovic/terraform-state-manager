@@ -10,6 +10,14 @@ async function handleUnauthorized(c: AuthContext, message: string): Promise<Resp
 	return c.json({ error: 'Unauthorized' }, 401);
 }
 
+// Single place that checks a "Bearer <token>" header against the AUTH_TOKEN secret.
+function isValidBearerToken(authHeader: string, env: Env): boolean {
+	// An unset or empty secret must never match an empty "Bearer " header.
+	if (!env.AUTH_TOKEN) return false;
+	const token = authHeader.split(' ')[1];
+	return token === env.AUTH_TOKEN;
+}
+
 // Middleware for combined Bearer and Basic authentication
 export async function combinedAuth(c: AuthContext, next: Next) {
 	const authHeader = c.req.header('Authorization');
@@ -20,8 +28,7 @@ export async function combinedAuth(c: AuthContext, next: Next) {
 
 	try {
 		if (authHeader.startsWith('Bearer ')) {
-			const token = authHeader.split(' ')[1];
-			if (token !== c.env.AUTH_TOKEN) {
+			if (!isValidBearerToken(authHeader, c.env)) {
 				return handleUnauthorized(c, 'Invalid Bearer token');
 			}
 			c.set('user', { username: 'admin', project: 'all', role: 'admin' });
@@ -47,6 +54,33 @@ export async function combinedAuth(c: AuthContext, next: Next) {
 		logger.error('Error in authentication:', error);
 		return handleUnauthorized(c, 'Internal server error during authentication');
 	}
+}
+
+// Middleware for bootstrap routes (initial admin creation).
+// Only the deployment owner's Bearer AUTH_TOKEN is accepted. Basic credentials are
+// rejected with 403 even when the user is an admin, because admins create users
+// through POST /api/v1/users instead.
+export async function requireBootstrapToken(c: AuthContext, next: Next) {
+	const authHeader = c.req.header('Authorization');
+
+	if (!authHeader) {
+		return handleUnauthorized(c, 'Missing Authorization header');
+	}
+
+	if (authHeader.startsWith('Bearer ')) {
+		if (!isValidBearerToken(authHeader, c.env)) {
+			return handleUnauthorized(c, 'Invalid Bearer token');
+		}
+		await next();
+		return;
+	}
+
+	if (authHeader.startsWith('Basic ')) {
+		logger.debug('Basic authentication is not allowed for bootstrap routes');
+		return c.json({ error: 'Forbidden' }, 403);
+	}
+
+	return handleUnauthorized(c, 'Invalid Authorization header format');
 }
 
 // Middleware for project-based authorization

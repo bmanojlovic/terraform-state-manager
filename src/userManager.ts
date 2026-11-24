@@ -1,4 +1,3 @@
-import { Hono } from 'hono';
 import { Env, AuthContext, isAdmin } from './types';
 import { hashPassword } from './utils';
 import { logger } from './logger';
@@ -135,14 +134,32 @@ export async function deleteUser(c: AuthContext) {
 	}
 }
 
-// Admin user initialization
-async function initAdminUser(c: AuthContext): Promise<Response> {
-	const { username, password } = await c.req.json();
-	if (!username || !password) {
+// Admin user initialization. Exposed directly as the POST /config/init handler so
+// its response reaches the client. Authorization is enforced by requireBootstrapToken.
+export async function initAdminUser(c: AuthContext): Promise<Response> {
+	let body: unknown;
+	try {
+		body = await c.req.json();
+	} catch (error) {
+		logger.debug('Invalid JSON body for initial admin user creation');
+		return c.json({ error: 'Invalid JSON body' }, 400);
+	}
+
+	const { username, password } = (body ?? {}) as { username?: unknown; password?: unknown };
+	if (
+		typeof username !== 'string' ||
+		username.trim() === '' ||
+		typeof password !== 'string' ||
+		password.trim() === ''
+	) {
 		return c.json({ error: 'Missing username or password' }, 400);
 	}
 
 	try {
+		if (await checkUserExists(c.env, username)) {
+			return c.json({ error: 'User already exists' }, 409);
+		}
+
 		const hashedPassword = await hashPassword(password);
 		await c.env.DB.prepare('INSERT INTO auth (username, password, project, role) VALUES (?, ?, ?, ?)')
 			.bind(username, hashedPassword, 'all', 'admin')
@@ -150,16 +167,19 @@ async function initAdminUser(c: AuthContext): Promise<Response> {
 		return c.json({ message: 'Initial admin user created successfully' }, 201);
 	} catch (error) {
 		logger.error('Error creating initial admin user:', error);
+		// A concurrent insert can still hit the UNIQUE constraint after the check above.
+		try {
+			if (await checkUserExists(c.env, username)) {
+				return c.json({ error: 'User already exists' }, 409);
+			}
+		} catch {
+			// Fall through to the generic error response.
+		}
 		return c.json({ error: 'Error creating initial admin user' }, 500);
 	}
 }
-
-const userManager = new Hono<{ Bindings: Env }>();
-userManager.post('/config/init', initAdminUser);
 
 // Backup function
 export async function createUsersBackup(env: Env): Promise<any[]> {
 	return await fetchAllUsers(env);
 }
-
-export default userManager;
