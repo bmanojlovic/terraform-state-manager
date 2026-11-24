@@ -1,0 +1,517 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import { env } from 'cloudflare:workers';
+import worker from '../src/index';
+import { hashPassword } from '../src/utils';
+import type { Env } from '../src/types';
+
+const ADMIN_TOKEN = 'test-admin-token';
+const BASE_URL = 'http://example.com';
+const EXECUTION_CTX = {
+	waitUntil() {},
+	passThroughOnException() {},
+};
+
+const DB = (env as unknown as { DB: D1Database }).DB;
+const BUCKET = (env as unknown as { BUCKET: R2Bucket }).BUCKET;
+const TEST_ENV = { ...env, AUTH_TOKEN: ADMIN_TOKEN } as unknown as Env;
+const fetchWorker = worker.fetch as unknown as (
+	request: Request,
+	env: Env,
+	ctx: { waitUntil(): void; passThroughOnException(): void },
+) => Promise<Response>;
+
+const basic = (username: string, password: string) => `Basic ${btoa(`${username}:${password}`)}`;
+const bearer = (token: string) => `Bearer ${token}`;
+
+type CallOptions = {
+	auth?: string;
+	body?: unknown;
+};
+
+async function call(method: string, path: string, options: CallOptions = {}): Promise<Response> {
+	const headers: Record<string, string> = {};
+	if (options.auth) {
+		headers.Authorization = options.auth;
+	}
+
+	let body: BodyInit | undefined;
+	if (options.body !== undefined) {
+		headers['Content-Type'] = 'application/json';
+		body = typeof options.body === 'string' ? options.body : JSON.stringify(options.body);
+	}
+
+	const request = new Request(`${BASE_URL}${path}`, { method, headers, body });
+	return fetchWorker(request, TEST_ENV, EXECUTION_CTX);
+}
+
+async function countRows(table: 'auth' | 'locks' | 'config'): Promise<number> {
+	const row = await DB.prepare(`SELECT COUNT(*) AS count FROM ${table}`).first<{ count: number }>();
+	return row?.count ?? 0;
+}
+
+async function rowFor(table: 'auth' | 'locks' | 'config', column: string, value: string): Promise<Record<string, unknown> | null> {
+	const row = await DB.prepare(`SELECT * FROM ${table} WHERE ${column} = ?`).bind(value).first<Record<string, unknown>>();
+	return row ?? null;
+}
+
+async function configValue(): Promise<string | null> {
+	const row = await rowFor('config', 'key', 'maxBackups');
+	return row ? String(row.value) : null;
+}
+
+async function lockFor(project: string, name: string): Promise<Record<string, unknown> | null> {
+	const row = await DB.prepare('SELECT * FROM locks WHERE project = ? AND name = ?')
+		.bind(project, name)
+		.first<Record<string, unknown>>();
+	return row ?? null;
+}
+
+async function r2Text(key: string): Promise<string | null> {
+	const object = await BUCKET.get(key);
+	return object ? await object.text() : null;
+}
+
+async function listR2Keys(): Promise<string[]> {
+	const keys: string[] = [];
+	let cursor: string | undefined;
+	do {
+		const listed = await BUCKET.list({ cursor });
+		keys.push(...listed.objects.map((object) => object.key));
+		cursor = listed.truncated ? listed.cursor : undefined;
+	} while (cursor);
+	return keys;
+}
+
+async function clearBucket(): Promise<void> {
+	let cursor: string | undefined;
+	do {
+		const listed = await BUCKET.list({ cursor });
+		const keys = listed.objects.map((object) => object.key);
+		if (keys.length > 0) {
+			await BUCKET.delete(keys);
+		}
+		cursor = listed.truncated ? listed.cursor : undefined;
+	} while (cursor);
+}
+
+const SEED_USERS: Array<[username: string, password: string, project: string, role: string]> = [
+	['alice', 'alice-pw', 'alpha', 'user'],
+	['bob', 'bob-pw', 'beta', 'user'],
+	['root', 'root-pw', 'all', 'admin'],
+];
+
+const STATE_ALPHA = '{"owner":"alpha"}';
+const STATE_BETA = '{"owner":"beta"}';
+const STATE_BETA_PROD = '{"owner":"beta-prod"}';
+
+async function resetFixtures(): Promise<void> {
+	await DB.batch([DB.prepare('DELETE FROM auth'), DB.prepare('DELETE FROM locks'), DB.prepare('DELETE FROM config')]);
+	await clearBucket();
+
+	for (const [username, password, project, role] of SEED_USERS) {
+		const hashedPassword = await hashPassword(password);
+		await DB.prepare('INSERT INTO auth (username, password, project, role) VALUES (?, ?, ?, ?)')
+			.bind(username, hashedPassword, project, role)
+			.run();
+	}
+
+	await BUCKET.put('alpha/terraform.tfstate', STATE_ALPHA);
+	await BUCKET.put('beta/terraform.tfstate', STATE_BETA);
+	await BUCKET.put('beta/env/prod.tfstate', STATE_BETA_PROD);
+
+	await DB.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('maxBackups', '5')").run();
+}
+
+beforeEach(async () => {
+	await resetFixtures();
+});
+
+describe('A. Authentication basics', () => {
+	it('A1: rejects a state request with no Authorization header', async () => {
+		const response = await call('GET', '/api/v1/states/alpha/terraform.tfstate');
+		expect(response.status).toBe(401);
+	});
+
+	it('A2: rejects an invalid Bearer token', async () => {
+		const response = await call('GET', '/api/v1/states/alpha/terraform.tfstate', { auth: bearer('wrong-token') });
+		expect(response.status).toBe(401);
+	});
+
+	it('A3: rejects a Basic request with the wrong password', async () => {
+		const response = await call('GET', '/api/v1/states/alpha/terraform.tfstate', { auth: basic('alice', 'wrong-pw') });
+		expect(response.status).toBe(401);
+	});
+
+	it('A4: rejects Basic auth for an unknown user', async () => {
+		const response = await call('GET', '/api/v1/states/alpha/terraform.tfstate', { auth: basic('nobody', 'whatever') });
+		expect(response.status).toBe(401);
+	});
+
+	it('A5: rejects a malformed Authorization scheme', async () => {
+		const response = await call('GET', '/api/v1/states/alpha/terraform.tfstate', { auth: 'Token xyz' });
+		expect(response.status).toBe(401);
+	});
+});
+
+describe('B. State routes, own project (positive controls)', () => {
+	it('B1: alice can read her own project state', async () => {
+		const response = await call('GET', '/api/v1/states/alpha/terraform.tfstate', { auth: basic('alice', 'alice-pw') });
+		expect(response.status).toBe(200);
+		expect(await response.text()).toBe(STATE_ALPHA);
+	});
+
+	it('B2: alice can write her own project state', async () => {
+		const newState = '{"owner":"alice-updated"}';
+		const response = await call('POST', '/api/v1/states/alpha/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+			body: newState,
+		});
+		expect(response.status).toBe(200);
+		expect(await r2Text('alpha/terraform.tfstate')).toBe(newState);
+	});
+
+	it('B3: alice can delete her own project state', async () => {
+		const response = await call('DELETE', '/api/v1/states/alpha/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+		});
+		expect(response.status).toBe(200);
+		expect(await r2Text('alpha/terraform.tfstate')).toBeNull();
+	});
+
+	it('B4: alice only sees state keys from her own project when listing', async () => {
+		const response = await call('GET', '/api/v1/states', { auth: basic('alice', 'alice-pw') });
+		expect(response.status).toBe(200);
+		const keys = (await response.json()) as string[];
+		expect(keys.length).toBeGreaterThan(0);
+		expect(keys.every((key) => key.startsWith('alpha/'))).toBe(true);
+		expect(keys.some((key) => key.startsWith('beta/'))).toBe(false);
+	});
+
+	it('B5: the Bearer admin can read any project state', async () => {
+		const response = await call('GET', '/api/v1/states/beta/terraform.tfstate', { auth: bearer(ADMIN_TOKEN) });
+		expect(response.status).toBe(200);
+		expect(await response.text()).toBe(STATE_BETA);
+	});
+
+	it('B6: an admin user can read any project state', async () => {
+		const response = await call('GET', '/api/v1/states/beta/env/prod.tfstate', { auth: basic('root', 'root-pw') });
+		expect(response.status).toBe(200);
+		expect(await response.text()).toBe(STATE_BETA_PROD);
+	});
+});
+
+describe('C. State routes, other project (must be denied)', () => {
+	it('C1: alice cannot read beta state', async () => {
+		const response = await call('GET', '/api/v1/states/beta/terraform.tfstate', { auth: basic('alice', 'alice-pw') });
+		const body = await response.text();
+		expect.soft(response.status).toBe(403);
+		expect.soft(body).not.toContain('beta');
+	});
+
+	it('C2: alice cannot read nested beta state', async () => {
+		const response = await call('GET', '/api/v1/states/beta/env/prod.tfstate', { auth: basic('alice', 'alice-pw') });
+		const body = await response.text();
+		expect.soft(response.status).toBe(403);
+		expect.soft(body).not.toContain('beta-prod');
+	});
+
+	it('C3: alice cannot write beta state and beta state is unchanged', async () => {
+		const response = await call('POST', '/api/v1/states/beta/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+			body: '{"owner":"alice-was-here"}',
+		});
+		expect.soft(response.status).toBe(403);
+		expect.soft(await r2Text('beta/terraform.tfstate')).toBe(STATE_BETA);
+	});
+
+	it('C4: alice cannot delete beta state and the object still exists', async () => {
+		const response = await call('DELETE', '/api/v1/states/beta/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+		});
+		expect.soft(response.status).toBe(403);
+		expect.soft(await r2Text('beta/terraform.tfstate')).toBe(STATE_BETA);
+	});
+
+	it('C5: path traversal does not expose beta state', async () => {
+		const paths = [
+			'/api/v1/states/alpha/../beta/terraform.tfstate',
+			'/api/v1/states/alpha/%2e%2e/beta/terraform.tfstate',
+		];
+
+		for (const path of paths) {
+			const response = await call('GET', path, { auth: basic('alice', 'alice-pw') });
+			const body = await response.text();
+			expect.soft([403, 404], `expected denial for ${path}, got ${response.status}`).toContain(response.status);
+			expect.soft(body, `beta content leaked for ${path}`).not.toContain('"owner":"beta"');
+		}
+	});
+
+	it('C6: percent-encoded beta project name cannot read beta state', async () => {
+		const response = await call('GET', '/api/v1/states/bet%61/terraform.tfstate', { auth: basic('alice', 'alice-pw') });
+		const body = await response.text();
+		expect.soft(response.status).toBe(403);
+		expect.soft(body).not.toContain('"owner":"beta"');
+	});
+
+	it('C7: a double slash before the project name cannot read beta state', async () => {
+		const response = await call('GET', '/api/v1/states//beta/terraform.tfstate', { auth: basic('alice', 'alice-pw') });
+		const body = await response.text();
+		expect.soft(response.status).not.toBe(200);
+		expect.soft(body).not.toContain('"owner":"beta"');
+	});
+
+	it('C8: a double slash before the states segment cannot read beta state', async () => {
+		const response = await call('GET', '/api/v1//states/beta/terraform.tfstate', { auth: basic('alice', 'alice-pw') });
+		const body = await response.text();
+		expect.soft(response.status).not.toBe(200);
+		expect.soft(body).not.toContain('"owner":"beta"');
+	});
+
+	it('C9: percent-encoded beta project name cannot write or delete beta state', async () => {
+		const write = await call('POST', '/api/v1/states/bet%61/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+			body: '{"owner":"alice-was-here"}',
+		});
+		expect.soft(write.status).not.toBe(200);
+		expect.soft(await r2Text('beta/terraform.tfstate')).toBe(STATE_BETA);
+
+		const remove = await call('DELETE', '/api/v1/states/bet%61/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+		});
+		expect.soft(remove.status).not.toBe(200);
+		expect.soft(await r2Text('beta/terraform.tfstate')).toBe(STATE_BETA);
+	});
+
+	it('C10: percent-encoded own project name still works', async () => {
+		const response = await call('GET', '/api/v1/states/alph%61/terraform.tfstate', { auth: basic('alice', 'alice-pw') });
+		expect.soft(response.status).toBe(200);
+		expect.soft(await response.text()).toBe(STATE_ALPHA);
+	});
+
+	it('C11: a user whose project is literally states cannot read beta state', async () => {
+		const hashedPassword = await hashPassword('steve-pw');
+		await DB.prepare('INSERT INTO auth (username, password, project, role) VALUES (?, ?, ?, ?)')
+			.bind('steve', hashedPassword, 'states', 'user')
+			.run();
+
+		const response = await call('GET', '/api/v1/states/beta/terraform.tfstate', { auth: basic('steve', 'steve-pw') });
+		const body = await response.text();
+		expect.soft(response.status).toBe(403);
+		expect.soft(body).not.toContain('"owner":"beta"');
+	});
+});
+
+describe('D. Lock routes, other project', () => {
+	it('D1: alice cannot lock beta state and no lock row is created', async () => {
+		const response = await call('POST', '/api/v1/lock/beta/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+			body: { ID: 'alice-lock' },
+		});
+		expect.soft(response.status).toBe(403);
+		expect.soft(await lockFor('beta', 'terraform.tfstate')).toBeNull();
+		expect.soft(await countRows('locks')).toBe(0);
+	});
+
+	it('D2: alice cannot release bob lock on beta state', async () => {
+		const acquire = await call('POST', '/api/v1/lock/beta/terraform.tfstate', {
+			auth: basic('bob', 'bob-pw'),
+			body: { ID: 'bob-lock' },
+		});
+		expect(acquire.status).toBe(200);
+
+		const response = await call('DELETE', '/api/v1/lock/beta/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+			body: { ID: 'bob-lock' },
+		});
+		expect.soft(response.status).toBe(403);
+		expect.soft(await lockFor('beta', 'terraform.tfstate')).not.toBeNull();
+	});
+
+	it('D3: alice cannot release bob lock through the unlock alias', async () => {
+		const acquire = await call('POST', '/api/v1/lock/beta/terraform.tfstate', {
+			auth: basic('bob', 'bob-pw'),
+			body: { ID: 'bob-lock' },
+		});
+		expect(acquire.status).toBe(200);
+
+		const response = await call('DELETE', '/api/v1/unlock/beta/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+			body: { ID: 'bob-lock' },
+		});
+		expect.soft(response.status).toBe(403);
+		expect.soft(await lockFor('beta', 'terraform.tfstate')).not.toBeNull();
+	});
+
+	it('D4: alice cannot read lock info for beta state', async () => {
+		const response = await call('GET', '/api/v1/lock/beta/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+		});
+		expect.soft(response.status).toBe(403);
+	});
+
+	it('D5: alice can acquire and release a lock on her own state', async () => {
+		const acquire = await call('POST', '/api/v1/lock/alpha/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+			body: { ID: 'alice-lock' },
+		});
+		expect(acquire.status).toBe(200);
+
+		const release = await call('DELETE', '/api/v1/lock/alpha/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+			body: { ID: 'alice-lock' },
+		});
+		expect(release.status).toBe(200);
+		expect(await lockFor('alpha', 'terraform.tfstate')).toBeNull();
+	});
+});
+
+describe('E. Initial admin creation', () => {
+	const initBody = { username: 'mallory', password: 'pw' };
+
+	it('E1: /config/init requires authentication and creates no user without it', async () => {
+		const response = await call('POST', '/config/init', { body: initBody });
+		expect.soft(response.status).toBe(401);
+		expect.soft(await rowFor('auth', 'username', 'mallory')).toBeNull();
+	});
+
+	it('E2: a non-admin cannot create the initial admin user', async () => {
+		const response = await call('POST', '/config/init', {
+			auth: basic('alice', 'alice-pw'),
+			body: initBody,
+		});
+		expect.soft(response.status).toBe(403);
+		expect.soft(await rowFor('auth', 'username', 'mallory')).toBeNull();
+	});
+
+	it('E3: the Bearer admin can create the initial admin user', async () => {
+		const response = await call('POST', '/config/init', {
+			auth: bearer(ADMIN_TOKEN),
+			body: initBody,
+		});
+		expect.soft(response.status).toBe(201);
+
+		const mallory = await rowFor('auth', 'username', 'mallory');
+		expect(mallory).not.toBeNull();
+		expect(mallory?.role).toBe('admin');
+	});
+});
+
+describe('F. Backup and config routes (admin only)', () => {
+	it('F1: alice cannot download the states backup', async () => {
+		const response = await call('GET', '/api/v1/backup/states', { auth: basic('alice', 'alice-pw') });
+		expect.soft(response.status).toBe(403);
+	});
+
+	it('F2: alice cannot download the users backup', async () => {
+		const response = await call('GET', '/api/v1/backup/users', { auth: basic('alice', 'alice-pw') });
+		expect.soft(response.status).toBe(403);
+	});
+
+	it('F3: alice cannot change configuration and maxBackups is unchanged', async () => {
+		const response = await call('POST', '/api/v1/config', {
+			auth: basic('alice', 'alice-pw'),
+			body: { maxBackups: 1 },
+		});
+		expect.soft(response.status).toBe(403);
+		expect.soft(await configValue()).toBe('5');
+	});
+
+	it('F4: alice cannot read configuration', async () => {
+		const response = await call('GET', '/api/v1/config', { auth: basic('alice', 'alice-pw') });
+		expect.soft(response.status).toBe(403);
+	});
+
+	it('F5: the admin can use backup and config routes', async () => {
+		const backup = await call('GET', '/api/v1/backup/states', { auth: bearer(ADMIN_TOKEN) });
+		expect(backup.status).toBe(200);
+		expect(backup.headers.get('Content-Type')).toBe('application/zip');
+
+		const update = await call('POST', '/api/v1/config', {
+			auth: bearer(ADMIN_TOKEN),
+			body: { maxBackups: 7 },
+		});
+		expect(update.status).toBe(200);
+		expect(await configValue()).toBe('7');
+
+		const read = await call('GET', '/api/v1/config', { auth: bearer(ADMIN_TOKEN) });
+		expect(read.status).toBe(200);
+		expect(await read.json()).toEqual({ maxBackups: 7 });
+	});
+});
+
+describe('G. User management', () => {
+	it('G1: alice lists only herself without a password field', async () => {
+		const response = await call('GET', '/api/v1/users', { auth: basic('alice', 'alice-pw') });
+		expect(response.status).toBe(200);
+		const users = (await response.json()) as Array<Record<string, unknown>>;
+		expect(users).toHaveLength(1);
+		expect(users[0].username).toBe('alice');
+		expect(Object.prototype.hasOwnProperty.call(users[0], 'password')).toBe(false);
+	});
+
+	it('G2: the admin lists users without password fields', async () => {
+		const response = await call('GET', '/api/v1/users', { auth: bearer(ADMIN_TOKEN) });
+		expect(response.status).toBe(200);
+		const users = (await response.json()) as Array<Record<string, unknown>>;
+		expect(users.length).toBeGreaterThanOrEqual(3);
+		for (const user of users) {
+			expect(Object.prototype.hasOwnProperty.call(user, 'password')).toBe(false);
+		}
+	});
+
+	it('G3: alice cannot create a user', async () => {
+		const response = await call('POST', '/api/v1/users', {
+			auth: basic('alice', 'alice-pw'),
+			body: { username: 'eve', password: 'eve-pw', project: 'alpha', role: 'user' },
+		});
+		expect.soft(response.status).toBe(403);
+		expect.soft(await rowFor('auth', 'username', 'eve')).toBeNull();
+	});
+
+	it('G4: alice cannot change bob password and bob can still log in', async () => {
+		const response = await call('PUT', '/api/v1/users/bob', {
+			auth: basic('alice', 'alice-pw'),
+			body: { password: 'x' },
+		});
+		expect.soft(response.status).toBe(403);
+
+		const bobLogin = await call('GET', '/api/v1/lock/beta/terraform.tfstate', { auth: basic('bob', 'bob-pw') });
+		expect.soft(bobLogin.status).toBe(200);
+	});
+
+	it('G5: alice cannot promote herself or change her project', async () => {
+		const response = await call('PUT', '/api/v1/users/alice', {
+			auth: basic('alice', 'alice-pw'),
+			body: { role: 'admin', project: 'all' },
+		});
+		expect.soft([200, 400]).toContain(response.status);
+
+		const alice = await rowFor('auth', 'username', 'alice');
+		expect.soft(alice?.role).toBe('user');
+		expect.soft(alice?.project).toBe('alpha');
+	});
+
+	it('G6: alice cannot delete bob', async () => {
+		const response = await call('DELETE', '/api/v1/users/bob', { auth: basic('alice', 'alice-pw') });
+		expect.soft(response.status).toBe(403);
+		expect.soft(await rowFor('auth', 'username', 'bob')).not.toBeNull();
+	});
+
+	it('G7: alice can change her own password', async () => {
+		const response = await call('PUT', '/api/v1/users/alice', {
+			auth: basic('alice', 'alice-pw'),
+			body: { password: 'new-pw' },
+		});
+		expect(response.status).toBe(200);
+
+		const withNewPassword = await call('GET', '/api/v1/lock/alpha/terraform.tfstate', {
+			auth: basic('alice', 'new-pw'),
+		});
+		expect(withNewPassword.status).toBe(200);
+
+		const withOldPassword = await call('GET', '/api/v1/lock/alpha/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+		});
+		expect(withOldPassword.status).toBe(401);
+	});
+});

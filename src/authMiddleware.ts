@@ -1,7 +1,7 @@
 import { Context, Next } from 'hono';
 import { Env, User, AuthContext } from './types';
 import { verifyPassword } from './utils';
-import { GLOBAL_ENDPOINTS } from './constants';
+import { isGlobalEndpoint } from './constants';
 import { logger } from './logger';
 
 // Helper function to handle unauthorized requests
@@ -60,7 +60,7 @@ export async function projectAuth(c: AuthContext, next: Next) {
 
 	const url = new URL(c.req.url);
 	const pathParts = url.pathname.split('/');
-	const projectName = pathParts[4]; // Assuming the URL structure is /api/v1/state/<projectName>/...
+	let projectName = pathParts[4]; // URL structure: /api/v1/<route>/<projectName>/<statePath>, route is states, lock or unlock
 	const statePath = pathParts.slice(5).join('/');
 
 	logger.debug(`projectAuth - User: ${user.username}, Project: ${projectName || 'undefined'}, State: ${statePath || 'undefined'}`);
@@ -71,7 +71,7 @@ export async function projectAuth(c: AuthContext, next: Next) {
 		return;
 	}
 
-	if (GLOBAL_ENDPOINTS.some((endpoint) => url.pathname.startsWith(endpoint))) {
+	if (isGlobalEndpoint(url.pathname)) {
 		logger.debug(`User ${user.username} accessing global endpoint`);
 		await next();
 		return;
@@ -80,6 +80,16 @@ export async function projectAuth(c: AuthContext, next: Next) {
 	if (!projectName) {
 		logger.debug(`No projectName found in URL for user: ${user.username}`);
 		return c.json({ error: 'Bad Request: Missing project name' }, 400);
+	}
+
+	// Route handlers read the project from Hono's c.req.param('projectName'),
+	// which is percent-decoded. Decode the raw path segment the same way so
+	// both see the same project name (for example bet%61 -> beta).
+	try {
+		projectName = decodeURIComponent(projectName);
+	} catch {
+		logger.debug(`Malformed projectName in URL for user: ${user.username}`);
+		return c.json({ error: 'Bad Request: Malformed project name' }, 400);
 	}
 
 	if (user.project !== projectName) {

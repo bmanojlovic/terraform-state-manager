@@ -102,5 +102,53 @@ describe('Auth Middleware', () => {
       expect(mockNext).not.toHaveBeenCalled();
       expect(result.status).toBe(403);
     });
+
+    it('should allow a non-admin user to list states via the exact global path', async () => {
+      mockContext.get.mockReturnValue({ username: 'user1', project: 'own-project', role: 'developer' });
+      mockContext.req.url = 'http://localhost/api/v1/states';
+
+      await projectAuth(mockContext, mockNext);
+
+      expect(mockNext).toHaveBeenCalled();
+    });
+
+    it('should deny a non-admin user access to another project below /states', async () => {
+      mockContext.get.mockReturnValue({ username: 'user1', project: 'own-project', role: 'developer' });
+      mockContext.req.url = 'http://localhost/api/v1/states/other-project/x';
+
+      const result = await projectAuth(mockContext, mockNext);
+
+      expect(mockNext).not.toHaveBeenCalled();
+      expect(result.status).toBe(403);
+    });
+
+    it('should allow a non-admin user access to their own project below /states', async () => {
+      mockContext.get.mockReturnValue({ username: 'user1', project: 'own-project', role: 'developer' });
+      mockContext.req.url = 'http://localhost/api/v1/states/own-project/x';
+
+      await projectAuth(mockContext, mockNext);
+
+      expect(mockNext).toHaveBeenCalled();
+    });
+
+    it('should not treat /api/v1/statesfoo as a global endpoint', async () => {
+      mockContext.get.mockReturnValue({ username: 'user1', project: 'own-project', role: 'developer' });
+      mockContext.req.url = 'http://localhost/api/v1/statesfoo';
+
+      const result = await projectAuth(mockContext, mockNext);
+
+      expect(mockNext).not.toHaveBeenCalled();
+      expect(result.status).toBe(400);
+    });
+
+    it('should reject a malformed percent-encoded project name', async () => {
+      mockContext.get.mockReturnValue({ username: 'user1', project: 'own-project', role: 'developer' });
+      mockContext.req.url = 'http://localhost/api/v1/states/own%2project/x';
+
+      const result = await projectAuth(mockContext, mockNext);
+
+      expect(mockNext).not.toHaveBeenCalled();
+      expect(result.status).toBe(400);
+    });
   });
 });
