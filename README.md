@@ -83,6 +83,34 @@ Note: Health check and version endpoints are not implemented in the current vers
 
 6. Deploy the worker: `wrangler deploy`
 
+## Telemetry
+
+The worker can export OpenTelemetry traces and metrics over OTLP/HTTP JSON with no extra
+dependencies. Telemetry is off when `OTEL_EXPORTER_OTLP_ENDPOINT` is unset or empty, which is the
+default for local development and tests.
+
+Set the collector base URL as a `[vars]` entry in your Wrangler config (the exporter posts to
+`<base>/v1/traces` and `<base>/v1/metrics`):
+
+```toml
+[vars]
+OTEL_EXPORTER_OTLP_ENDPOINT = "https://otel.example.com"
+```
+
+If the collector needs authentication, store the standard `key=value,key2=value2` header list as a
+secret (values may be percent-encoded):
+
+```bash
+wrangler secret put OTEL_EXPORTER_OTLP_HEADERS
+# Example input: Authorization=Bearer%20example
+```
+
+The secret is never logged. Every export carries `service.name=tsm`, the package version as
+`service.version`, and `tenant.id=owner` as resource attributes. Traces contain one server span per
+request plus client spans for R2 and D1 calls. Metrics include request counts and durations and
+per-backend call counts and durations. Request and object contents, credentials, SQL text, and R2
+object keys are never included.
+
 ## Usage
 
 ### Configuring cf_tsm (tsm-admin)

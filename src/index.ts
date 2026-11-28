@@ -7,8 +7,11 @@ import { listUsers, addUser, updateUser, deleteUser, initAdminUser } from './use
 import { getConfig, setConfig } from './configManager';
 import { Env, AuthContext } from './types';
 import { logger } from './logger';
+import { telemetryMiddleware } from './telemetry';
 
 const app = new Hono<{ Bindings: Env }>();
+// Telemetry must be first so it also covers CORS preflight and auth failures.
+app.use('*', telemetryMiddleware);
 app.use('*', cors());
 
 const terraformGroup = new Hono<{ Bindings: Env }>();
