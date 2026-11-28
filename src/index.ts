@@ -1,8 +1,8 @@
-import { Hono } from 'hono';
+import { Hono, Next } from 'hono';
 import { cors } from 'hono/cors';
 import { getState, setState, deleteState, listStates } from './stateManager';
 import { acquireLock, releaseLock, getLockInfo } from './lockManager';
-import { projectAuth, combinedAuth, requireBootstrapToken } from './authMiddleware';
+import { projectAuth, combinedAuth, adminOnly, requireBootstrapToken } from './authMiddleware';
 import { listUsers, addUser, updateUser, deleteUser, initAdminUser } from './userManager';
 import { getConfig, setConfig } from './configManager';
 import { Env, AuthContext } from './types';
@@ -12,7 +12,12 @@ const app = new Hono<{ Bindings: Env }>();
 app.use('*', cors());
 
 const terraformGroup = new Hono<{ Bindings: Env }>();
-terraformGroup.use('*', combinedAuth, projectAuth);
+// Authenticate and authorize only the project-scoped terraform routes. Applying
+// this at '*' would also run it for every other /api/v1/* request, because the
+// group is mounted under /api/v1.
+terraformGroup.use('/states/*', combinedAuth, projectAuth);
+terraformGroup.use('/lock/*', combinedAuth, projectAuth);
+terraformGroup.use('/unlock/*', combinedAuth, projectAuth);
 
 // Helper function to get project name and state path
 const getProjectAndStatePath = (c: AuthContext, prefix: string) => {
@@ -109,10 +114,11 @@ app.route('/api/v1', terraformGroup);
 
 // User management routes
 const usersGroup = new Hono<{ Bindings: Env }>();
-usersGroup.use('*', combinedAuth, async (c, next) => {
+const logUserManagementRoute = async (c: AuthContext, next: Next) => {
 	logger.debug(`Accessing user management route: ${c.req.method} ${c.req.path}`);
 	await next();
-});
+};
+usersGroup.use('/users/*', combinedAuth, logUserManagementRoute);
 usersGroup.get('/users', (c: AuthContext) => {
 	const user = c.get('user');
 	return listUsers(c);
@@ -127,7 +133,7 @@ import { createStatesBackup, createUsersBackupZip } from './backupManager';
 
 // Configuration routes
 const configGroup = new Hono<{ Bindings: Env }>();
-configGroup.use('*', combinedAuth, async (c, next) => {
+configGroup.use('/config', combinedAuth, adminOnly, async (c, next) => {
 	logger.debug(`Accessing configuration management route: ${c.req.method} ${c.req.path}`);
 	await next();
 });
@@ -149,7 +155,7 @@ app.route('/api/v1', configGroup);
 
 // Backup routes
 const backupGroup = new Hono<{ Bindings: Env }>();
-backupGroup.use('*', combinedAuth, async (c, next) => {
+backupGroup.use('/backup/*', combinedAuth, adminOnly, async (c, next) => {
 	logger.debug(`Accessing backup route: ${c.req.method} ${c.req.path}`);
 	await next();
 });

@@ -1,5 +1,5 @@
 import { Context, Next } from 'hono';
-import { Env, User, AuthContext } from './types';
+import { Env, User, AuthContext, isAdmin } from './types';
 import { verifyPassword } from './utils';
 import { isGlobalEndpoint } from './constants';
 import { logger } from './logger';
@@ -81,6 +81,24 @@ export async function requireBootstrapToken(c: AuthContext, next: Next) {
 	}
 
 	return handleUnauthorized(c, 'Invalid Authorization header format');
+}
+
+// Middleware for admin-only routes. It must run after combinedAuth so that
+// c.get('user') is already populated.
+export async function adminOnly(c: AuthContext, next: Next) {
+	const user = c.get('user');
+
+	if (!user) {
+		logger.debug('User object not found in context');
+		return c.json({ error: 'Unauthorized' }, 401);
+	}
+
+	if (!isAdmin(user)) {
+		logger.debug(`User ${user.username} is not an admin`);
+		return c.json({ error: 'Forbidden' }, 403);
+	}
+
+	await next();
 }
 
 // Middleware for project-based authorization

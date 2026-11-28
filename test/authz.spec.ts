@@ -521,6 +521,89 @@ describe('F. Backup and config routes (admin only)', () => {
 		expect(read.status).toBe(200);
 		expect(await read.json()).toEqual({ maxBackups: 7 });
 	});
+
+	it('F6: bob (another non-admin) cannot use backup or config routes', async () => {
+		const stateBackup = await call('GET', '/api/v1/backup/states', { auth: basic('bob', 'bob-pw') });
+		expect.soft(stateBackup.status).toBe(403);
+
+		const usersBackup = await call('GET', '/api/v1/backup/users', { auth: basic('bob', 'bob-pw') });
+		expect.soft(usersBackup.status).toBe(403);
+
+		const read = await call('GET', '/api/v1/config', { auth: basic('bob', 'bob-pw') });
+		expect.soft(read.status).toBe(403);
+
+		const update = await call('POST', '/api/v1/config', {
+			auth: basic('bob', 'bob-pw'),
+			body: { maxBackups: 1 },
+		});
+		expect.soft(update.status).toBe(403);
+		expect.soft(await configValue()).toBe('5');
+	});
+
+	it('F7: a Basic admin user can use backup and config routes', async () => {
+		const stateBackup = await call('GET', '/api/v1/backup/states', { auth: basic('root', 'root-pw') });
+		expect.soft(stateBackup.status).toBe(200);
+		expect.soft(stateBackup.headers.get('Content-Type')).toBe('application/zip');
+
+		const usersBackup = await call('GET', '/api/v1/backup/users', { auth: basic('root', 'root-pw') });
+		expect.soft(usersBackup.status).toBe(200);
+		expect.soft(usersBackup.headers.get('Content-Type')).toBe('application/zip');
+
+		const update = await call('POST', '/api/v1/config', {
+			auth: basic('root', 'root-pw'),
+			body: { maxBackups: 4 },
+		});
+		expect.soft(update.status).toBe(200);
+		expect.soft(await configValue()).toBe('4');
+	});
+
+	it('F8: backup and config routes reject requests without credentials', async () => {
+		const backup = await call('GET', '/api/v1/backup/states');
+		expect.soft(backup.status).toBe(401);
+
+		const config = await call('GET', '/api/v1/config');
+		expect.soft(config.status).toBe(401);
+	});
+});
+
+describe('H. Routing and middleware scope', () => {
+	it('H1: alice can list users without a missing project name error', async () => {
+		const response = await call('GET', '/api/v1/users', { auth: basic('alice', 'alice-pw') });
+		expect.soft(response.status).toBe(200);
+
+		const body = await response.text();
+		expect.soft(body).not.toContain('Missing project name');
+
+		const users = JSON.parse(body) as Array<Record<string, unknown>>;
+		expect.soft(users).toHaveLength(1);
+		expect.soft(users[0].username).toBe('alice');
+	});
+
+	it('H2: an unknown path under /api/v1 without credentials returns 404', async () => {
+		const response = await call('GET', '/api/v1/does-not-exist');
+		expect(response.status).toBe(404);
+	});
+
+	it('H3: alice can list states and only sees keys from her own project', async () => {
+		const response = await call('GET', '/api/v1/states', { auth: basic('alice', 'alice-pw') });
+		expect.soft(response.status).toBe(200);
+
+		const keys = (await response.json()) as string[];
+		expect.soft(keys).toContain('alpha/terraform.tfstate');
+		expect.soft(keys.every((key) => key.startsWith('alpha/'))).toBe(true);
+	});
+
+	it('H4: alice still cannot read or unlock state in another project', async () => {
+		const read = await call('GET', '/api/v1/states/beta/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+		});
+		expect.soft(read.status).toBe(403);
+
+		const unlock = await call('DELETE', '/api/v1/unlock/beta/terraform.tfstate', {
+			auth: basic('alice', 'alice-pw'),
+		});
+		expect.soft(unlock.status).toBe(403);
+	});
 });
 
 describe('G. User management', () => {
