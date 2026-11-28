@@ -354,6 +354,26 @@ describe('C. State routes, other project (must be denied)', () => {
 		expect.soft(response.status).toBe(403);
 		expect.soft(body).not.toContain('"owner":"beta"');
 	});
+
+	it('C12: encoded line breaks in the path never skip auth middleware (GHSA-h7mg-cq63-vhpq)', async () => {
+		const lineBreaks = ['%0A', '%0D', '%E2%80%A8', '%E2%80%A9'];
+		for (const t of lineBreaks) {
+			for (const path of [
+				`/api/v1/states/beta/terraform${t}.tfstate`,
+				`/api/v1/states/beta${t}/terraform.tfstate`,
+				`/api/v1/lock/beta/terraform${t}.tfstate`,
+				`/api/v1/backup/states${t}`,
+				`/api/v1/config${t}`,
+			]) {
+				for (const auth of [undefined, basic('alice', 'alice-pw')]) {
+					const response = await call('GET', path, { auth });
+					const body = await response.text();
+					expect.soft(response.status, `${path} auth=${auth ? 'alice' : 'none'}`).not.toBe(200);
+					expect.soft(body, `${path} leaked beta`).not.toContain('"owner":"beta');
+				}
+			}
+		}
+	});
 });
 
 describe('D. Lock routes, other project', () => {
