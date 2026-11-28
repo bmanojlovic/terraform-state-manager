@@ -1,6 +1,6 @@
 import requests
 import json
-from .utils import BASE_URL, get_auth_header, debug_print
+from .utils import BASE_URL, get_auth_header, debug_print, redact_headers
 
 class StateManager:
     @staticmethod
@@ -47,7 +47,7 @@ class StateManager:
             params['project'] = project
 
         debug_print(f"Sending request to {url}", debug)
-        debug_print(f"Headers: {headers}", debug)
+        debug_print(f"Headers: {redact_headers(headers)}", debug)
         debug_print(f"Params: {params}", debug)
 
         response = requests.get(url, headers=headers, params=params)
@@ -75,7 +75,7 @@ class StateManager:
             "Authorization": get_auth_header()
         }
         debug_print(f"Sending request to {url}", debug)
-        debug_print(f"Headers: {headers}", debug)
+        debug_print(f"Headers: {redact_headers(headers)}", debug)
 
         response = requests.get(url, headers=headers)
         debug_print(f"Response status code: {response.status_code}", debug)
@@ -93,7 +93,7 @@ class StateManager:
             "Authorization": get_auth_header()
         }
         debug_print(f"Sending request to {url}", debug)
-        debug_print(f"Headers: {headers}", debug)
+        debug_print(f"Headers: {redact_headers(headers)}", debug)
 
         with open(file_path, 'r') as file:
             state_content = file.read()
@@ -114,7 +114,7 @@ class StateManager:
             "Authorization": get_auth_header()
         }
         debug_print(f"Sending request to {url}", debug)
-        debug_print(f"Headers: {headers}", debug)
+        debug_print(f"Headers: {redact_headers(headers)}", debug)
 
         response = requests.delete(url, headers=headers)
         debug_print(f"Response status code: {response.status_code}", debug)
@@ -132,7 +132,7 @@ class StateManager:
             "Authorization": get_auth_header()
         }
         debug_print(f"Sending request to {url}", debug)
-        debug_print(f"Headers: {headers}", debug)
+        debug_print(f"Headers: {redact_headers(headers)}", debug)
         response = requests.get(url, headers=headers)
         debug_print(f"Response status code: {response.status_code}", debug)
         if response.status_code == 200:

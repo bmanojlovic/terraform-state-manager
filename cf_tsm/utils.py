@@ -8,6 +8,12 @@ def debug_print(message, debug_enabled=False):
     if debug_enabled:
         print(f"Debug: {message}")
 
+def redact_headers(headers):
+    return {
+        key: ("<redacted>" if key.lower() == "authorization" else value)
+        for key, value in headers.items()
+    }
+
 def get_auth_header() -> Optional[str]:
     tsm_auth_token = os.environ.get("TSM_AUTH_TOKEN")
     if tsm_auth_token:

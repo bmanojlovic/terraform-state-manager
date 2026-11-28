@@ -2,6 +2,12 @@ import { Env, AuthContext, isAdmin } from './types';
 import { hashPassword } from './utils';
 import { logger } from './logger';
 
+// The existing CLI, README and tests use developer for normal project users.
+const ALLOWED_ROLES = new Set(['admin', 'user', 'developer']);
+
+const isNonEmptyString = (value: unknown): value is string =>
+	typeof value === 'string' && value.trim() !== '';
+
 // Helper functions
 async function checkUserExists(env: Env, username: string): Promise<boolean> {
 	const existingUser = await env.DB.prepare('SELECT username FROM auth WHERE username = ?').bind(username).first();
@@ -39,9 +45,25 @@ export async function addUser(c: AuthContext) {
 			return c.json({ error: 'Unauthorized' }, 403);
 		}
 
-		const { username, password, project, role } = await c.req.json();
-		if (!username || !password || !project || !role) {
+		let body: unknown;
+		try {
+			body = await c.req.json();
+		} catch {
+			return c.json({ error: 'Invalid JSON body' }, 400);
+		}
+
+		const { username, password, project, role } = (body ?? {}) as Record<string, unknown>;
+		if (
+			!isNonEmptyString(username) ||
+			typeof password !== 'string' ||
+			password.length === 0 ||
+			!isNonEmptyString(project) ||
+			!isNonEmptyString(role)
+		) {
 			return c.json({ error: 'Missing required fields' }, 400);
+		}
+		if (!ALLOWED_ROLES.has(role)) {
+			return c.json({ error: 'Invalid role' }, 400);
 		}
 
 		if (await checkUserExists(c.env, username)) {
@@ -60,11 +82,7 @@ export async function addUser(c: AuthContext) {
 		}
 	} catch (error) {
 		logger.error('Error adding user:', error);
-		if (error instanceof Error) {
-			return c.json({ error: 'Error adding user', details: error.message }, 500);
-		} else {
-			return c.json({ error: 'Error adding user', details: 'An unknown error occurred' }, 500);
-		}
+		return c.json({ error: 'Error adding user' }, 500);
 	}
 }
 

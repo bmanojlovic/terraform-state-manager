@@ -2,7 +2,7 @@ import requests
 import getpass
 import json
 import os
-from .utils import BASE_URL, get_auth_header, debug_print
+from .utils import BASE_URL, get_auth_header, debug_print, redact_headers
 
 class UserManager:
     @staticmethod
@@ -87,7 +87,7 @@ class UserManager:
             "Authorization": get_auth_header()
         }
         debug_print(f"URL used: {url}", debug)
-        debug_print(f"Headers used: {headers}", debug)
+        debug_print(f"Headers used: {redact_headers(headers)}", debug)
         response = requests.get(url, headers=headers)
         debug_print(f"Response status code: {response.status_code}", debug)
         debug_print(f"Response content: {json.dumps(response.json(), indent=2)}", debug)

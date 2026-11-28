@@ -20,9 +20,17 @@ export AUTH_TOKEN="${AUTH_TOKEN:?AUTH_TOKEN not set and not found in .dev.vars}"
 
 LOG="$(mktemp)"
 DEV_PID=""
+PGID=""
 cleanup() {
-  [ -n "$DEV_PID" ] && kill "$DEV_PID" 2>/dev/null || true
-  pkill -f "wrangler dev" 2>/dev/null || true
+  # wrangler dev runs in its own process group (setsid), so kill only that group.
+  if [ -n "$PGID" ]; then
+    kill -- -"$PGID" 2>/dev/null || true
+  fi
+  # Fall back to the wrapper PID and its children if the group kill did not work.
+  if [ -n "$DEV_PID" ]; then
+    pkill -P "$DEV_PID" 2>/dev/null || true
+    kill "$DEV_PID" 2>/dev/null || true
+  fi
   rm -f "$LOG"
 }
 trap cleanup EXIT
@@ -31,8 +39,10 @@ echo ">> Applying local D1 migrations"
 npx wrangler d1 migrations apply tsm --local >/dev/null 2>&1 || true
 
 echo ">> Starting wrangler dev on :${PORT}"
-npx wrangler dev --local --port "$PORT" > "$LOG" 2>&1 &
+# setsid gives wrangler dev its own process group so cleanup cannot touch other runs.
+setsid npx wrangler dev --local --port "$PORT" > "$LOG" 2>&1 &
 DEV_PID=$!
+PGID="$DEV_PID"
 
 echo ">> Waiting for tsm to come up"
 up=""

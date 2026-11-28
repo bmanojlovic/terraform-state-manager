@@ -45,10 +45,34 @@ export async function hashPassword(password: string): Promise<string> {
   return btoa(String.fromCharCode(...result));
 }
 
-// Function to verify a password against a stored hash
+// Compare two byte arrays without an early exit on the first difference.
+export function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+
+  const subtle = crypto.subtle as SubtleCrypto & {
+    timingSafeEqual?: (a: ArrayBuffer | ArrayBufferView, b: ArrayBuffer | ArrayBufferView) => boolean;
+  };
+  if (typeof subtle.timingSafeEqual === 'function') {
+    try {
+      return subtle.timingSafeEqual(a, b);
+    } catch {
+      // Fall through to the manual comparison when the runtime rejects it.
+    }
+  }
+
+  let difference = 0;
+  for (let index = 0; index < a.length; index++) {
+    difference |= a[index] ^ b[index];
+  }
+  return difference === 0;
+}
+
 export async function verifyPassword(password: string, storedHash: string): Promise<boolean> {
   try {
     const combined = new Uint8Array(atob(storedHash).split('').map(char => char.charCodeAt(0)));
+    // A valid hash is a 16 byte salt followed by a 32 byte derived key.
+    if (combined.length !== 48) return false;
+
     const salt = combined.slice(0, 16);
     const storedDerivedKey = combined.slice(16);
     
@@ -78,8 +102,7 @@ export async function verifyPassword(password: string, storedHash: string): Prom
     
     const newDerivedKey = new Uint8Array(derivedBits);
     
-    // Constant-time comparison
-    return newDerivedKey.every((value, index) => value === storedDerivedKey[index]);
+    return constantTimeEqual(newDerivedKey, storedDerivedKey);
   } catch (error) {
     logger.error('Password verification error:', error);
     return false;

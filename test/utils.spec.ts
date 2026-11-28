@@ -53,5 +53,23 @@ describe('Utils', () => {
       
       expect(result).toBe(false);
     });
+
+    it('should reject a stored hash that is too short', async () => {
+      const password = 'testpassword';
+      const hash = await hashPassword(password);
+      const combined = Uint8Array.from(atob(hash), (char) => char.charCodeAt(0));
+      const shortHash = btoa(String.fromCharCode(...combined.slice(0, 20)));
+
+      expect(await verifyPassword(password, shortHash)).toBe(false);
+    });
+
+    it('should reject a stored hash that is too long', async () => {
+      const password = 'testpassword';
+      const hash = await hashPassword(password);
+      const combined = Uint8Array.from(atob(hash), (char) => char.charCodeAt(0));
+      const longHash = btoa(String.fromCharCode(...combined, 0));
+
+      expect(await verifyPassword(password, longHash)).toBe(false);
+    });
   });
 });

@@ -1,6 +1,6 @@
 import { Context, Next } from 'hono';
 import { Env, User, AuthContext, isAdmin } from './types';
-import { verifyPassword } from './utils';
+import { verifyPassword, constantTimeEqual } from './utils';
 import { isGlobalEndpoint } from './constants';
 import { logger } from './logger';
 
@@ -11,11 +11,17 @@ async function handleUnauthorized(c: AuthContext, message: string): Promise<Resp
 }
 
 // Single place that checks a "Bearer <token>" header against the AUTH_TOKEN secret.
-function isValidBearerToken(authHeader: string, env: Env): boolean {
+async function digestToken(token: string): Promise<Uint8Array> {
+	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+	return new Uint8Array(digest);
+}
+
+async function isValidBearerToken(authHeader: string, env: Env): Promise<boolean> {
 	// An unset or empty secret must never match an empty "Bearer " header.
 	if (!env.AUTH_TOKEN) return false;
-	const token = authHeader.split(' ')[1];
-	return token === env.AUTH_TOKEN;
+	const token = authHeader.split(' ')[1] ?? '';
+	const [presentedDigest, expectedDigest] = await Promise.all([digestToken(token), digestToken(env.AUTH_TOKEN)]);
+	return constantTimeEqual(presentedDigest, expectedDigest);
 }
 
 // Middleware for combined Bearer and Basic authentication
@@ -28,12 +34,25 @@ export async function combinedAuth(c: AuthContext, next: Next) {
 
 	try {
 		if (authHeader.startsWith('Bearer ')) {
-			if (!isValidBearerToken(authHeader, c.env)) {
+			if (!(await isValidBearerToken(authHeader, c.env))) {
 				return handleUnauthorized(c, 'Invalid Bearer token');
 			}
 			c.set('user', { username: 'admin', project: 'all', role: 'admin' });
 		} else if (authHeader.startsWith('Basic ')) {
-			const [username, password] = atob(authHeader.split(' ')[1]).split(':');
+			let decoded: string;
+			try {
+				decoded = atob(authHeader.slice('Basic '.length));
+			} catch {
+				return handleUnauthorized(c, 'Invalid Basic credentials encoding');
+			}
+
+			const separator = decoded.indexOf(':');
+			if (separator === -1) {
+				return handleUnauthorized(c, 'Invalid Basic credentials format');
+			}
+
+			const username = decoded.slice(0, separator);
+			const password = decoded.slice(separator + 1);
 			const user = await c.env.DB.prepare('SELECT * FROM auth WHERE username = ?')
 				.bind(username)
 				.first<{ username: string; password: string; project: string; role: string }>();
@@ -68,7 +87,7 @@ export async function requireBootstrapToken(c: AuthContext, next: Next) {
 	}
 
 	if (authHeader.startsWith('Bearer ')) {
-		if (!isValidBearerToken(authHeader, c.env)) {
+		if (!(await isValidBearerToken(authHeader, c.env))) {
 			return handleUnauthorized(c, 'Invalid Bearer token');
 		}
 		await next();

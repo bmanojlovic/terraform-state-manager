@@ -164,6 +164,48 @@ describe('A. Authentication basics', () => {
 			}
 		}
 	});
+
+	it('A7: a created user can log in with a password that contains colons', async () => {
+		const create = await call('POST', '/api/v1/users', {
+			auth: bearer(ADMIN_TOKEN),
+			body: { username: 'carol', password: 'pa:ss:word', project: 'alpha', role: 'user' },
+		});
+		expect(create.status).toBe(201);
+
+		const withFullPassword = await call('GET', '/api/v1/states/alpha/terraform.tfstate', {
+			auth: basic('carol', 'pa:ss:word'),
+		});
+		expect.soft(withFullPassword.status).toBe(200);
+		expect.soft(await withFullPassword.text()).toBe(STATE_ALPHA);
+
+		const withTruncatedPassword = await call('GET', '/api/v1/states/alpha/terraform.tfstate', {
+			auth: basic('carol', 'pa'),
+		});
+		expect(withTruncatedPassword.status).toBe(401);
+	});
+
+	it('A8: a Basic header that is not valid base64 or has no colon is rejected with 401', async () => {
+		const invalidBase64 = await call('GET', '/api/v1/states/alpha/terraform.tfstate', { auth: 'Basic %%%' });
+		expect.soft(invalidBase64.status).toBe(401);
+
+		const noColon = await call('GET', '/api/v1/states/alpha/terraform.tfstate', { auth: `Basic ${btoa('nocolon')}` });
+		expect.soft(noColon.status).toBe(401);
+	});
+
+	it('A9: Bearer comparison accepts only the exact token', async () => {
+		const correct = await call('GET', '/api/v1/states', { auth: bearer(ADMIN_TOKEN) });
+		expect(correct.status).toBe(200);
+
+		const variants = [
+			`${ADMIN_TOKEN}x`,
+			ADMIN_TOKEN.slice(0, -1),
+			`${ADMIN_TOKEN.slice(0, -1)}Z`,
+		];
+		for (const token of variants) {
+			const response = await call('GET', '/api/v1/states', { auth: bearer(token) });
+			expect.soft(response.status, `token ${JSON.stringify(token)} must be rejected`).toBe(401);
+		}
+	});
 });
 
 describe('B. State routes, own project (positive controls)', () => {
@@ -606,6 +648,13 @@ describe('H. Routing and middleware scope', () => {
 	});
 });
 
+const INVALID_USER_BODIES: Array<[name: string, body: unknown]> = [
+	['a non-string username', { username: { evil: 'x' }, password: 'pw', project: 'alpha', role: 'user' }],
+	['a missing project', { username: 'gina', password: 'pw', role: 'user' }],
+	['an empty password', { username: 'gina', password: '', project: 'alpha', role: 'user' }],
+	['an unknown role', { username: 'gina', password: 'pw', project: 'alpha', role: 'superuser' }],
+];
+
 describe('G. User management', () => {
 	it('G1: alice lists only herself without a password field', async () => {
 		const response = await call('GET', '/api/v1/users', { auth: basic('alice', 'alice-pw') });
@@ -680,5 +729,37 @@ describe('G. User management', () => {
 			auth: basic('alice', 'alice-pw'),
 		});
 		expect(withOldPassword.status).toBe(401);
+	});
+
+	it('G8: invalid create-user input is rejected with 400 and creates no row', async () => {
+		for (const [name, body] of INVALID_USER_BODIES) {
+			const before = await countRows('auth');
+			const response = await call('POST', '/api/v1/users', { auth: bearer(ADMIN_TOKEN), body });
+			expect.soft(response.status, `expected 400 for ${name}`).toBe(400);
+			expect.soft(await countRows('auth'), `no row must be created for ${name}`).toBe(before);
+		}
+
+		expect.soft(await rowFor('auth', 'username', 'gina')).toBeNull();
+	});
+
+	it('G9: user route error bodies do not include a details key', async () => {
+		const responses: Response[] = [];
+		for (const [, body] of INVALID_USER_BODIES) {
+			responses.push(await call('POST', '/api/v1/users', { auth: bearer(ADMIN_TOKEN), body }));
+		}
+
+		responses.push(
+			await call('POST', '/api/v1/users', {
+				auth: bearer(ADMIN_TOKEN),
+				body: { username: 'root', password: 'other', project: 'all', role: 'admin' },
+			}),
+		);
+
+		for (const response of responses) {
+			if (response.status === 400 || response.status === 409 || response.status === 500) {
+				const body = (await response.json()) as Record<string, unknown>;
+				expect.soft(Object.prototype.hasOwnProperty.call(body, 'details'), `details leaked in ${response.status} body`).toBe(false);
+			}
+		}
 	});
 });
