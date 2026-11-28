@@ -9,6 +9,9 @@ export interface Env extends HonoEnv {
   AUTH_TOKEN: string;    // Authentication token for admin operations
   OTEL_EXPORTER_OTLP_ENDPOINT?: string; // OTLP/HTTP base URL, unset disables telemetry
   OTEL_EXPORTER_OTLP_HEADERS?: string;  // OTLP headers as key=value,key2=value2 (secret)
+  STATE_KEY?: string;                   // base64 of 32 random bytes, enables encryption at rest
+  STATE_KEY_ID?: string;                // short id for STATE_KEY, defaults to k1
+  [key: string]: unknown;               // allows STATE_KEY_<id> old keys
 }
 
 export interface User {

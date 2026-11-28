@@ -51,13 +51,16 @@ terraformGroup.get('/states', async (c: AuthContext) => {
 terraformGroup.get('/states/:projectName/*', async (c: AuthContext) => {
 	const { projectName, statePath } = getProjectAndStatePath(c, 'states');
 	logger.debug(`Getting state for project: ${projectName}, state path: ${statePath}`);
-	return await getState(projectName, statePath, c.env);
+	return await getState(projectName, statePath, c.env, { telemetry: c.get('telemetry') });
 });
 
 terraformGroup.post('/states/:projectName/*', async (c: AuthContext) => {
 	const { projectName, statePath } = getProjectAndStatePath(c, 'states');
 	// Stream the request body straight to R2 instead of buffering with .text().
-	return await setState(projectName, statePath, c.req.raw.body, c.env);
+	return await setState(projectName, statePath, c.req.raw.body, c.env, {
+		telemetry: c.get('telemetry'),
+		contentLength: c.req.header('Content-Length'),
+	});
 });
 
 terraformGroup.delete('/states/:projectName/*', async (c: AuthContext) => {

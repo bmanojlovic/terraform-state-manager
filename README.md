@@ -69,6 +69,39 @@ Note: Health check and version endpoints are not implemented in the current vers
 - Secure storage of sensitive information in environment variables
 - CORS (Cross-Origin Resource Sharing) enabled for API endpoints
 
+## Encryption at rest
+
+Terraform state can be encrypted before it reaches R2. Terraform still sends and receives plain JSON; the Worker encrypts uploads and decrypts downloads. Encryption is off when `STATE_KEY` is unset, so local development and existing deployments keep working with plain objects until a key is configured.
+
+Create a key (exactly 32 random bytes, base64 encoded) and store it as a Worker secret:
+
+```bash
+openssl rand -base64 32 | wrangler secret put STATE_KEY
+```
+
+Optionally set a short key id (letters, digits, `_` and `-`, at most 32 characters). The default is `k1`:
+
+```bash
+wrangler secret put STATE_KEY_ID
+# enter k1
+```
+
+All new writes use `STATE_KEY` and `STATE_KEY_ID`. Objects written before encryption was enabled are returned as plain text and become encrypted on their next write.
+
+To rotate, keep the previous key under `STATE_KEY_<oldid>` and set the new current key:
+
+```bash
+wrangler secret put STATE_KEY_k1   # paste the old key
+wrangler secret put STATE_KEY      # paste the new key
+wrangler secret put STATE_KEY_ID   # enter k2
+```
+
+Old keys are only used for reads. Remove an old key once no object still uses it. The admin states backup endpoint returns decrypted JSON and lists objects it could not decrypt in `BACKUP_ERRORS.txt` instead of including ciphertext.
+
+The first chunk of a download is authenticated before the response starts. If a later chunk fails authentication, the response has already started with status 200, so the body ends early and is not valid state JSON; unauthenticated bytes are never returned.
+
+Warning: losing every key loses every state. Keep a copy of every key outside Cloudflare.
+
 ## Setup and Deployment
 
 1. Clone this repository
