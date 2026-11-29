@@ -34,7 +34,7 @@ export interface CreateTelemetryOptions {
 }
 
 const SERVICE_NAME = 'tsm';
-const TENANT_ID = 'owner';
+const TENANT_ID = 'tsm';
 const SCOPE_NAME = 'tsm.telemetry';
 
 // Explicit buckets required for tsm.request.duration_ms. The same buckets are
@@ -160,7 +160,10 @@ class ActiveTelemetry implements TelemetryRecorder {
 	constructor(env: Env, endpoint: string, options: CreateTelemetryOptions) {
 		this.endpoint = endpoint.replace(/\/+$/, '');
 		this.headers = parseHeaders(env.OTEL_EXPORTER_OTLP_HEADERS);
-		this.fetchFn = options.fetch ?? globalThis.fetch;
+		// Keep fetch unbound from this object: workerd throws "Illegal invocation"
+		// when its global fetch is called as a method of another receiver.
+		const fetchImpl = options.fetch ?? globalThis.fetch;
+		this.fetchFn = (input, init) => fetchImpl(input, init);
 		this.now = options.now ?? (() => Date.now());
 		this.startedAtMs = this.now();
 		this.traceId = randomHex(16);
@@ -303,8 +306,10 @@ class ActiveTelemetry implements TelemetryRecorder {
 				headers: { ...this.headers },
 				body: JSON.stringify(payload),
 			});
+			if (!response.ok) logger.error(`Telemetry export ${path} returned HTTP ${response.status}`);
 			return response.ok;
-		} catch {
+		} catch (error) {
+			logger.error(`Telemetry export ${path} failed: ${error instanceof Error ? error.name : 'unknown error'}`);
 			return false;
 		}
 	}

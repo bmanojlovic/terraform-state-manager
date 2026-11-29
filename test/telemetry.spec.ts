@@ -184,7 +184,7 @@ describe('OpenTelemetry export', () => {
 		const tracesCall = calls.find((call) => call.url.endsWith('/v1/traces'));
 		const resourceAttributes = attributesOf(resourceAttributesOf(parsePayload(tracesCall)));
 		expect(resourceAttributes['service.name']).toBe('tsm');
-		expect(resourceAttributes['tenant.id']).toBe('owner');
+		expect(resourceAttributes['tenant.id']).toBe('tsm');
 		expect(typeof resourceAttributes['service.version']).toBe('string');
 
 		for (const span of spansOf(parsePayload(tracesCall))) {
@@ -362,5 +362,22 @@ describe('OpenTelemetry export', () => {
 		installFetch(async () => new Response('nope', { status: 500 }));
 		const serverError = await call('GET', '/api/v1/states', { auth: bearer(ADMIN_TOKEN), env: ENABLED_ENV });
 		expect(serverError.status).toBe(200);
+	});
+});
+
+describe('telemetry exporter fetch binding', () => {
+	it('calls fetch without a foreign receiver (workerd throws Illegal invocation otherwise)', async () => {
+		const urls: string[] = [];
+		// Mimics the workerd global fetch: it refuses to run when invoked as a
+		// method of some other object.
+		const strictFetch = function (this: unknown, input: RequestInfo | URL): Promise<Response> {
+			if (this !== undefined && this !== globalThis) throw new TypeError('Illegal invocation');
+			urls.push(String(input));
+			return Promise.resolve(new Response('{}', { status: 200 }));
+		} as typeof fetch;
+		const recorder = createTelemetry(ENABLED_ENV, { fetch: strictFetch });
+		recorder.count('tsm.requests', 1, {});
+		await recorder.flush();
+		expect(urls).toEqual([`${ENDPOINT}/v1/traces`, `${ENDPOINT}/v1/metrics`]);
 	});
 });
