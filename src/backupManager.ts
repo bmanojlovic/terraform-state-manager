@@ -1,9 +1,12 @@
 import { Env } from './types';
-import JSZip from 'jszip';
 import { createUsersBackup } from './userManager';
 import { logger } from './logger';
 import { decryptStream, loadKeyring, StateCryptoError } from './stateCrypto';
 import type { StateKeyring } from './stateCrypto';
+import { zipStream } from './zipStream';
+import type { ZipEntry } from './zipStream';
+
+const encoder = new TextEncoder();
 
 function concatChunks(parts: Uint8Array[]): Uint8Array {
 	const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
@@ -62,47 +65,52 @@ async function decryptBody(keyring: StateKeyring, body: ReadableStream<Uint8Arra
 	return concatChunks(parts);
 }
 
-// Function to create a zip file containing all usable Terraform state files.
-// Encrypted objects (current states and version copies) are decrypted first so
-// the ZIP always contains the JSON Terraform wrote. Legacy objects pass through
-// unchanged. Objects that cannot be decrypted are left out and listed in
-// BACKUP_ERRORS.txt without any of their content.
-export async function createStatesBackup(env: Env): Promise<Response> {
-	const zip = new JSZip();
+// Walk the bucket one object at a time so a large backup never has to hold the
+// whole archive in memory. Encrypted objects (current states and version
+// copies) are decrypted first so the ZIP always contains the JSON Terraform
+// wrote. Legacy objects pass through unchanged. Objects that cannot be
+// decrypted are left out and listed in BACKUP_ERRORS.txt without any of their
+// content.
+async function* stateEntries(env: Env, keyring: StateKeyring): AsyncGenerator<ZipEntry> {
 	const errors: string[] = [];
 
-	try {
-		const keyring = await loadKeyring(env);
+	let cursor: string | undefined;
+	do {
+		const objects = await env.BUCKET.list(cursor ? { cursor } : undefined);
 
-		// List all objects in the bucket, page by page.
-		let cursor: string | undefined;
-		do {
-			const objects = await env.BUCKET.list(cursor ? { cursor } : undefined);
-
-			for (const object of objects.objects) {
-				const state = await env.BUCKET.get(object.key);
-				if (!state) continue;
-				try {
-					zip.file(object.key, await decryptBody(keyring, state.body));
-				} catch (error) {
-					const outcome = error instanceof StateCryptoError ? error.outcome : 'error';
-					const keyId = error instanceof StateCryptoError ? error.keyId ?? 'unknown' : 'unknown';
-					errors.push(`${object.key}\tkey_id=${keyId}\toutcome=${outcome}`);
-					logger.error(`Skipping an undecryptable state in backup (key id ${keyId}, ${outcome})`);
-				}
+		for (const object of objects.objects) {
+			const state = await env.BUCKET.get(object.key);
+			if (!state) continue;
+			try {
+				yield {
+					name: object.key,
+					data: await decryptBody(keyring, state.body),
+					modified: object.uploaded,
+				};
+			} catch (error) {
+				const outcome = error instanceof StateCryptoError ? error.outcome : 'error';
+				const keyId = error instanceof StateCryptoError ? error.keyId ?? 'unknown' : 'unknown';
+				errors.push(`${object.key}\tkey_id=${keyId}\toutcome=${outcome}`);
+				logger.error(`Skipping an undecryptable state in backup (key id ${keyId}, ${outcome})`);
 			}
-
-			cursor = objects.truncated ? objects.cursor : undefined;
-		} while (cursor);
-
-		if (errors.length > 0) {
-			zip.file('BACKUP_ERRORS.txt', `${errors.join('\n')}\n`);
 		}
 
-		// Generate the zip file
-		const zipBuffer = await zip.generateAsync({ type: 'arraybuffer' });
+		cursor = objects.truncated ? objects.cursor : undefined;
+	} while (cursor);
 
-		return new Response(zipBuffer, {
+	if (errors.length > 0) {
+		yield { name: 'BACKUP_ERRORS.txt', data: encoder.encode(`${errors.join('\n')}\n`) };
+	}
+}
+
+// Function to create a zip file containing all usable Terraform state files.
+export async function createStatesBackup(env: Env): Promise<Response> {
+	try {
+		// Load the keyring before the response starts so a bad key configuration
+		// still becomes a JSON 500 instead of a broken ZIP stream.
+		const keyring = await loadKeyring(env);
+
+		return new Response(zipStream(stateEntries(env, keyring)), {
 			status: 200,
 			headers: {
 				'Content-Type': 'application/zip',
@@ -121,12 +129,11 @@ export async function createStatesBackup(env: Env): Promise<Response> {
 // Function to create a backup of user information
 export async function createUsersBackupZip(env: Env): Promise<Response> {
 	const usersBackup = await createUsersBackup(env);
-	const zip = new JSZip();
-	zip.file('users_backup.json', JSON.stringify(usersBackup));
+	const entries: ZipEntry[] = [
+		{ name: 'users_backup.json', data: encoder.encode(JSON.stringify(usersBackup)) },
+	];
 
-	const zipBuffer = await zip.generateAsync({ type: 'arraybuffer' });
-
-	return new Response(zipBuffer, {
+	return new Response(zipStream(entries), {
 		status: 200,
 		headers: {
 			'Content-Type': 'application/zip',

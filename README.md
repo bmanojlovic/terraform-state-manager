@@ -186,7 +186,7 @@ The `tsm-admin` CLI provides several commands for managing the Terraform State M
 
 3. State Management:
    - List states: `tsm-admin state list [--username <username>] [--project <project>]`
-   - Download all states: `tsm-admin state download-all`
+   - Download all states: `tsm-admin state download [--output <path>] [--server]`. By default the CLI lists every state and downloads each one separately before writing the ZIP locally; use `--output` to choose the file (default `terraform_states_backup.zip`) and `--server` to let the Worker build the ZIP instead. The command exits with code 1 if any state could not be downloaded.
 
 4. Debugging:
    - Most commands support a `--debug` flag for verbose output.

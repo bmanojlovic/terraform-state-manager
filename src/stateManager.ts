@@ -276,16 +276,20 @@ export async function listStates(c: AuthContext): Promise<string[]> {
 			logger.error('Debug: BUCKET is undefined');
 			throw new Error('Internal server error: BUCKET is undefined');
 		}
-		const objects = await c.env.BUCKET.list();
+		const states: string[] = [];
+		let cursor: string | undefined;
+		do {
+			const objects = await c.env.BUCKET.list(cursor ? { cursor } : undefined);
+			for (const object of objects.objects) states.push(object.key);
+			cursor = objects.truncated ? objects.cursor : undefined;
+		} while (cursor);
+
 		logger.debug(`Debug: Successfully listed objects from R2 bucket`);
-
-		const states = objects.objects.map((obj: { key: string }) => obj.key);
-
 		logger.debug(`Debug: Found ${states.length} states`);
 		return states;
 	} catch (error) {
 		logger.error(`Error listing states:`, error);
-		return []; // Return an empty array instead of throwing
+		throw error;
 	}
 }
 
