@@ -6,18 +6,25 @@ import type { TelemetryAttributes, TelemetryRecorder } from './telemetry';
 import {
 	CHUNK_SIZE,
 	ENCRYPTED_CHUNK_SIZE,
+	MAGIC,
 	TAG_SIZE,
 	StateCryptoError,
 	decryptStream,
 	encryptStream,
 	encryptedLength,
 	loadKeyring,
+	plaintextLength,
 } from './stateCrypto';
 import type { CryptoHeaderInfo, CryptoStreamStats, StateKeyring } from './stateCrypto';
 
 export interface GetStateOptions {
 	telemetry?: TelemetryRecorder;
+	// Internal: how many times the read was restarted because the object changed
+	// between the header read and the body read.
+	attempt?: number;
 }
+
+const MAX_READ_ATTEMPTS = 3;
 
 export interface SetStateOptions {
 	telemetry?: TelemetryRecorder;
@@ -26,6 +33,16 @@ export interface SetStateOptions {
 
 const DECRYPT_SPAN = 'tsm.state.decrypt';
 const ENCRYPT_SPAN = 'tsm.state.encrypt';
+// A ranged get of the header: 14 base bytes plus any one-byte key id length.
+const HEADER_READ_LENGTH = 270;
+
+function startsWithMagic(bytes: Uint8Array): boolean {
+	if (bytes.byteLength < MAGIC.length) return false;
+	for (let index = 0; index < MAGIC.length; index++) {
+		if (bytes[index] !== MAGIC.charCodeAt(index)) return false;
+	}
+	return true;
+}
 
 function parseContentLength(value: string | number | null | undefined): number | undefined {
 	if (typeof value === 'number') {
@@ -46,8 +63,11 @@ function cryptoMetricAttributes(
 	op: 'encrypt' | 'decrypt',
 	outcome: string,
 	keyId: string,
+	path?: 'native' | 'decrypt',
 ): TelemetryAttributes {
-	return { op, outcome, key_id: keyId };
+	const attributes: TelemetryAttributes = { op, outcome, key_id: keyId };
+	if (path) attributes.path = path;
+	return attributes;
 }
 
 function recordCryptoOp(
@@ -56,9 +76,10 @@ function recordCryptoOp(
 	outcome: string,
 	keyId: string,
 	startedMs: number,
+	path?: 'native' | 'decrypt',
 ): void {
 	if (!telemetry) return;
-	const attributes = cryptoMetricAttributes(op, outcome, keyId);
+	const attributes = cryptoMetricAttributes(op, outcome, keyId, path);
 	telemetry.count('tsm.crypto.ops', 1, attributes);
 	telemetry.duration('tsm.crypto.op_ms', Math.max(0, Date.now() - startedMs), attributes);
 }
@@ -106,6 +127,110 @@ function missingKeyResponse(): Response {
 		status: 500,
 		headers: { 'Content-Type': 'application/json' },
 	});
+}
+
+const CHANGED = Symbol('changed');
+
+// The body read must return the same object version as the header read: a
+// write in between would otherwise pair one version's header decision with
+// another version's bytes (for example ciphertext served as legacy plaintext).
+async function getSameVersion(
+	bucket: R2Bucket,
+	key: string,
+	etag: string,
+): Promise<R2ObjectBody | null | typeof CHANGED> {
+	const object = await bucket.get(key, { onlyIf: { etagMatches: etag } });
+	if (!object) return null;
+	if (!('body' in object)) return CHANGED;
+	return object as R2ObjectBody;
+}
+
+async function retryChangedRead(
+	projectName: string,
+	statePath: string,
+	env: Env,
+	options: GetStateOptions,
+	stateName: string,
+): Promise<Response> {
+	const attempt = (options.attempt ?? 0) + 1;
+	if (attempt < MAX_READ_ATTEMPTS) {
+		return getState(projectName, statePath, env, { ...options, attempt });
+	}
+	logger.error(`State ${stateName} kept changing during the read`);
+	return new Response(JSON.stringify({ error: 'State changed during read, retry' }), {
+		status: 503,
+		headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
+	});
+}
+
+function stateNotFoundResponse(): Response {
+	return new Response(JSON.stringify({ error: 'State not found' }), {
+		status: 404,
+		headers: { 'Content-Type': 'application/json' },
+	});
+}
+
+// Some tests and embedders pass a minimal object with only a body stream instead
+// of a full R2ObjectBody. Buffer that single object and handle it here so the
+// streaming contract above does not depend on the range get being supported.
+async function getStateFromBufferedObject(
+	object: { body: ReadableStream | null },
+	keyring: StateKeyring,
+	telemetry: TelemetryRecorder | undefined,
+	stateName: string,
+): Promise<Response> {
+	const startedMs = Date.now();
+	const bytes = new Uint8Array(await new Response(object.body as BodyInit | null).arrayBuffer());
+
+	if (!startsWithMagic(bytes)) {
+		const attributes: TelemetryAttributes = {
+			key_id: 'none',
+			outcome: 'legacy',
+			bytes: bytes.byteLength,
+			chunks: 0,
+			path: 'native',
+		};
+		await withSpan(telemetry, DECRYPT_SPAN, attributes, async () => undefined);
+		recordCryptoOp(telemetry, 'decrypt', 'legacy', 'none', startedMs, 'native');
+		telemetry?.count('tsm.crypto.legacy_reads', 1);
+		return new Response(bytes, {
+			headers: {
+				'Content-Type': 'application/json',
+				'Content-Length': String(bytes.byteLength),
+			},
+		});
+	}
+
+	const transform = decryptStream(keyring);
+	const pump = new Response(bytes).body?.pipeTo(transform.writable).catch(() => undefined);
+	const attributes: TelemetryAttributes = {
+		key_id: keyring.keyId ?? 'none',
+		outcome: 'ok',
+		path: 'decrypt',
+	};
+	try {
+		const plainBytes = new Uint8Array(await new Response(transform.readable).arrayBuffer());
+		if (pump) await pump;
+		attributes.bytes = plainBytes.byteLength;
+		await withSpan(telemetry, DECRYPT_SPAN, attributes, async () => undefined);
+		recordCryptoOp(telemetry, 'decrypt', 'ok', String(attributes.key_id), startedMs, 'decrypt');
+		return new Response(plainBytes, {
+			headers: {
+				'Content-Type': 'application/json',
+				'Content-Length': String(plainBytes.byteLength),
+			},
+		});
+	} catch (error) {
+		if (pump) await pump;
+		const cryptoError =
+			error instanceof StateCryptoError ? error : new StateCryptoError('State decryption failed', 'auth_failed');
+		attributes.key_id = cryptoError.keyId ?? keyring.keyId ?? 'none';
+		attributes.outcome = cryptoError.outcome;
+		recordCryptoOp(telemetry, 'decrypt', cryptoError.outcome, String(attributes.key_id), startedMs, 'decrypt');
+		logger.error(`Error decrypting state for ${stateName}: ${cryptoError.outcome}`);
+		if (cryptoError.outcome === 'no_key') return missingKeyResponse();
+		return decryptionFailedResponse();
+	}
 }
 
 function decryptStats(
@@ -198,21 +323,95 @@ export async function getState(
 	}
 
 	try {
-		const object = await env.BUCKET.get(sanitizedStateName);
+		// Read the header first. A ranged get is cheap, and the first four bytes
+		// decide whether the object is legacy plaintext or TSM1 ciphertext.
+		let headerObject: R2ObjectBody | null;
+		try {
+			headerObject = await env.BUCKET.get(sanitizedStateName, {
+				range: { offset: 0, length: HEADER_READ_LENGTH },
+			});
+		} catch {
+			// A range request is not supported everywhere (for example on an empty
+			// object in some local runtimes). Fall back to one normal get.
+			const object = await env.BUCKET.get(sanitizedStateName);
+			if (!object) {
+				logger.debug(`Debug: State not found for ${fullStateName}`);
+				return stateNotFoundResponse();
+			}
+			return await getStateFromBufferedObject(object, keyring, telemetry, sanitizedStateName);
+		}
 
+		if (!headerObject) {
+			logger.debug(`Debug: State not found for ${fullStateName}`);
+			return stateNotFoundResponse();
+		}
+
+		if (typeof (headerObject as { arrayBuffer?: unknown }).arrayBuffer !== 'function') {
+			return await getStateFromBufferedObject(headerObject, keyring, telemetry, sanitizedStateName);
+		}
+
+		const headerBytes = new Uint8Array(await headerObject.arrayBuffer());
+
+		if (!startsWithMagic(headerBytes)) {
+			// Legacy plaintext: hand the R2 body to the response untouched, so no
+			// JavaScript runs per chunk on large objects.
+			const startedMs = Date.now();
+			const object = await getSameVersion(env.BUCKET, sanitizedStateName, headerObject.etag);
+			if (object === CHANGED) return retryChangedRead(projectName, statePath, env, options, fullStateName);
+			if (!object) {
+				logger.debug(`Debug: State not found for ${fullStateName}`);
+				return stateNotFoundResponse();
+			}
+			const attributes: TelemetryAttributes = {
+				key_id: 'none',
+				outcome: 'legacy',
+				bytes: object.size,
+				chunks: 0,
+				path: 'native',
+			};
+			await withSpan(telemetry, DECRYPT_SPAN, attributes, async () => undefined);
+			recordCryptoOp(telemetry, 'decrypt', 'legacy', 'none', startedMs, 'native');
+			telemetry?.count('tsm.crypto.legacy_reads', 1);
+			return new Response(object.body, {
+				headers: {
+					'Content-Type': 'application/json',
+					'Content-Length': String(object.size),
+				},
+			});
+		}
+
+		const keyIdLength = headerBytes.byteLength >= 6 ? headerBytes[5] : 0;
+		const object = await getSameVersion(env.BUCKET, sanitizedStateName, headerObject.etag);
+		if (object === CHANGED) return retryChangedRead(projectName, statePath, env, options, fullStateName);
 		if (!object) {
 			logger.debug(`Debug: State not found for ${fullStateName}`);
-			return new Response(JSON.stringify({ error: 'State not found' }), {
-				status: 404,
-				headers: { 'Content-Type': 'application/json' },
-			});
+			return stateNotFoundResponse();
+		}
+
+		const startedMs = Date.now();
+		const plainLength = plaintextLength(object.size, keyIdLength);
+		if (plainLength === null) {
+			const cryptoError = new StateCryptoError('State decryption failed', 'auth_failed');
+			const keyId = keyring.keyId ?? 'none';
+			recordCryptoOp(telemetry, 'decrypt', 'auth_failed', keyId, startedMs, 'decrypt');
+			await recordFailureSpan(
+				telemetry,
+				DECRYPT_SPAN,
+				{ key_id: keyId, outcome: 'auth_failed', path: 'decrypt' },
+				cryptoError,
+			);
+			logger.error(`Error decrypting state for ${sanitizedStateName}: auth_failed`);
+			return decryptionFailedResponse();
 		}
 
 		// Decrypt and authenticate the first chunk before returning a 200. A bad
 		// key, a bad header or a tampered first chunk therefore becomes a proper
 		// JSON 500 instead of a broken successful response.
-		const startedMs = Date.now();
-		const attributes: TelemetryAttributes = { key_id: keyring.keyId ?? 'none', outcome: 'ok' };
+		const attributes: TelemetryAttributes = {
+			key_id: keyring.keyId ?? 'none',
+			outcome: 'ok',
+			path: 'decrypt',
+		};
 		let headerInfo: CryptoHeaderInfo | undefined;
 		const transform = decryptStream(keyring, {
 			onHeader(info) {
@@ -235,29 +434,37 @@ export async function getState(
 					: new StateCryptoError('State decryption failed', 'auth_failed');
 			attributes.key_id = cryptoError.keyId ?? keyring.keyId ?? 'none';
 			attributes.outcome = cryptoError.outcome;
-			recordCryptoOp(telemetry, 'decrypt', cryptoError.outcome, String(attributes.key_id), startedMs);
+			recordCryptoOp(telemetry, 'decrypt', cryptoError.outcome, String(attributes.key_id), startedMs, 'decrypt');
 			logger.error(`Error decrypting state for ${sanitizedStateName}: ${cryptoError.outcome}`);
 			if (cryptoError.outcome === 'no_key') return missingKeyResponse();
 			return decryptionFailedResponse();
 		}
 
-		const objectSize = typeof (object as { size?: unknown }).size === 'number' ? (object as { size: number }).size : undefined;
-		const stats = decryptStats(headerInfo, objectSize, keyring, primed.value);
+		const stats = decryptStats(headerInfo, object.size, keyring, primed.value);
 		attributes.key_id = stats.keyId;
 		attributes.outcome = stats.outcome;
 		attributes.bytes = stats.bytes;
 		attributes.chunks = stats.chunks;
-		recordCryptoOp(telemetry, 'decrypt', stats.outcome, stats.keyId, startedMs);
+		recordCryptoOp(telemetry, 'decrypt', stats.outcome, stats.keyId, startedMs, 'decrypt');
 		if (stats.outcome === 'legacy') {
 			telemetry?.count('tsm.crypto.legacy_reads', 1);
 		}
 
-		// A failure in a later chunk can only abort this stream: the 200 has
-		// already been sent, so the client sees a truncated, invalid body and
-		// never unauthenticated plaintext bytes.
-		const body = primed.done ? null : prependFirstChunk(primed.value, reader);
-		return new Response(body, {
-			headers: { 'Content-Type': 'application/json' },
+		// A FixedLengthStream makes the announced length part of the stream
+		// contract: workerd errors the body if fewer bytes arrive, and a failure
+		// in a later chunk can therefore no longer look like a valid 200 body.
+		const fixedLength = new FixedLengthStream(plainLength);
+		const plainBody = primed.done ? null : prependFirstChunk(primed.value, reader);
+		if (plainBody) {
+			void plainBody.pipeTo(fixedLength.writable).catch(() => undefined);
+		} else {
+			void fixedLength.writable.close().catch(() => undefined);
+		}
+		return new Response(fixedLength.readable, {
+			headers: {
+				'Content-Type': 'application/json',
+				'Content-Length': String(plainLength),
+			},
 		});
 	} catch (error) {
 		logger.error(`Error getting state for ${fullStateName}:`, error);

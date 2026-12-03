@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import urllib.parse
 import zipfile
 
@@ -11,6 +12,8 @@ from .utils import BASE_URL, get_auth_header, debug_print, redact_headers
 
 # Seconds to wait for the server on each backup request (connect and read).
 REQUEST_TIMEOUT = 120
+# Client-side backup retries per state for transient failures.
+MAX_ATTEMPTS = 3
 
 class StateManager:
     @staticmethod
@@ -217,19 +220,46 @@ class StateManager:
                     state_url = f"{BASE_URL}/api/v1/states/{urllib.parse.quote(key, safe='/')}"
                     debug_print(f"Sending request to {state_url}", debug)
                     debug_print(f"Headers: {redact_headers(headers)}", debug)
-                    try:
-                        state_response = requests.get(
-                            state_url, headers=headers, timeout=REQUEST_TIMEOUT
-                        )
-                    except requests.RequestException as error:
-                        failures.append(f"{key}\t{error.__class__.__name__}")
-                        debug_print(f"Failed to download {key}: {error.__class__.__name__}", debug)
+                    body = None
+                    failure = None
+                    for attempt in range(MAX_ATTEMPTS):
+                        try:
+                            state_response = requests.get(
+                                state_url, headers=headers, timeout=REQUEST_TIMEOUT
+                            )
+                        except requests.RequestException as error:
+                            failure = f"{key}\t{error.__class__.__name__}"
+                            retry = True
+                        else:
+                            debug_print(
+                                f"Response status code: {state_response.status_code}", debug
+                            )
+                            if state_response.status_code == 200:
+                                candidate = state_response.content
+                                try:
+                                    json.loads(candidate)
+                                except (TypeError, ValueError):
+                                    failure = f"{key}\tinvalid JSON"
+                                    retry = True
+                                else:
+                                    body = candidate
+                                    retry = False
+                            else:
+                                failure = f"{key}\tHTTP {state_response.status_code}"
+                                retry = 500 <= state_response.status_code < 600
+
+                        if body is not None or not retry:
+                            break
+                        if attempt < MAX_ATTEMPTS - 1:
+                            time.sleep(2 ** attempt)
+                            debug_print(
+                                f"Retrying {key} after attempt {attempt + 1}", debug
+                            )
+
+                    if body is None:
+                        failures.append(failure)
+                        debug_print(f"Failed to download {key}: {failure}", debug)
                         continue
-                    debug_print(f"Response status code: {state_response.status_code}", debug)
-                    if state_response.status_code != 200:
-                        failures.append(f"{key}\tHTTP {state_response.status_code}")
-                        continue
-                    body = state_response.content
                     archive.writestr(key, body)
                     manifest.append(f"{hashlib.sha256(body).hexdigest()}  {key}\n")
                     stored += 1

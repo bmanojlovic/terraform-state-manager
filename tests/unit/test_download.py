@@ -61,6 +61,7 @@ def server(monkeypatch):
         monkeypatch.setattr(state_management, "BASE_URL", BASE)
         monkeypatch.setattr(state_management, "get_auth_header", lambda: AUTH)
         monkeypatch.setattr(state_management.requests, "get", fake.get)
+        monkeypatch.setattr(state_management.time, "sleep", lambda seconds: None)
         return fake
 
     return install
@@ -178,3 +179,83 @@ def test_d9_handle_action_exits_non_zero_on_failures(monkeypatch):
     assert raised.value.code == 1
     monkeypatch.setattr(StateManager, "download_all_states", staticmethod(lambda **kwargs: 0))
     StateManager.handle_action(parse(["download"]))
+
+
+class FlakyServer(FakeServer):
+    """Answers each state GET from a per-key script: bytes, an int status or an exception."""
+
+    def __init__(self, scripts):
+        super().__init__({key: b"" for key in scripts})
+        self.scripts = {key: list(steps) for key, steps in scripts.items()}
+
+    def get(self, url, headers=None, params=None, **kwargs):
+        if url == f"{BASE}/api/v1/states":
+            self.calls.append((url, dict(headers or {})))
+            return FakeResponse(200, b"", list(self.scripts))
+        self.calls.append((url, dict(headers or {})))
+        key = requests.utils.unquote(url[len(f"{BASE}/api/v1/states/"):])
+        step = self.scripts[key].pop(0) if len(self.scripts[key]) > 1 else self.scripts[key][0]
+        if isinstance(step, Exception):
+            raise step
+        if isinstance(step, int):
+            return FakeResponse(step, b'{"error":"x"}')
+        return FakeResponse(200, step)
+
+
+@pytest.fixture
+def flaky(monkeypatch):
+    def install(scripts):
+        fake = FlakyServer(scripts)
+        monkeypatch.setattr(state_management, "BASE_URL", BASE)
+        monkeypatch.setattr(state_management, "get_auth_header", lambda: AUTH)
+        monkeypatch.setattr(state_management.requests, "get", fake.get)
+        monkeypatch.setattr(state_management.time, "sleep", lambda seconds: None)
+        return fake
+
+    return install
+
+
+def state_calls(fake, key):
+    return [url for url, _ in fake.calls if url.endswith("/" + key)]
+
+
+def test_d10_truncated_json_is_retried_and_the_full_state_is_stored(flaky, tmp_path):
+    full = b'{"serial": 7, "resources": []}'
+    fake = flaky({"alpha/terraform.tfstate": [full[:10], full]})
+    out = tmp_path / "b.zip"
+    assert StateManager.download_all_states(output=str(out)) == 0
+    assert read_zip(out)["alpha/terraform.tfstate"] == full
+    assert len(state_calls(fake, "alpha/terraform.tfstate")) == 2
+
+
+def test_d11_state_that_never_parses_is_a_failure_after_three_attempts(flaky, tmp_path):
+    fake = flaky({"alpha/terraform.tfstate": [b'{"cut": ']})
+    out = tmp_path / "b.zip"
+    assert StateManager.download_all_states(output=str(out)) == 1
+    files = read_zip(out)
+    assert "alpha/terraform.tfstate" not in files
+    assert "alpha/terraform.tfstate\tinvalid JSON" in files["BACKUP_ERRORS.txt"].decode()
+    assert len(state_calls(fake, "alpha/terraform.tfstate")) == 3
+
+
+def test_d12_transient_errors_are_retried(flaky, tmp_path):
+    body = b'{"ok": true}'
+    fake = flaky({
+        "alpha/a.tfstate": [requests.ConnectionError("reset"), body],
+        "alpha/b.tfstate": [503, body],
+    })
+    out = tmp_path / "b.zip"
+    assert StateManager.download_all_states(output=str(out)) == 0
+    files = read_zip(out)
+    assert files["alpha/a.tfstate"] == body
+    assert files["alpha/b.tfstate"] == body
+    assert len(state_calls(fake, "alpha/a.tfstate")) == 2
+    assert len(state_calls(fake, "alpha/b.tfstate")) == 2
+
+
+def test_d13_client_errors_are_not_retried(flaky, tmp_path):
+    fake = flaky({"alpha/gone.tfstate": [404]})
+    out = tmp_path / "b.zip"
+    assert StateManager.download_all_states(output=str(out)) == 1
+    assert "alpha/gone.tfstate\tHTTP 404" in read_zip(out)["BACKUP_ERRORS.txt"].decode()
+    assert len(state_calls(fake, "alpha/gone.tfstate")) == 1

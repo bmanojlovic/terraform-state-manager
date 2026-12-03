@@ -7,6 +7,7 @@ import {
 	encryptStream,
 	encryptedLength,
 	loadKeyring,
+	plaintextLength,
 } from '../src/stateCrypto';
 import type { StateKeyring } from '../src/stateCrypto';
 import type { Env } from '../src/types';
@@ -236,5 +237,41 @@ describe('stateCrypto object format v1', () => {
 		expect(encryptedLength(0)).toBe(14 + 2 + TAG_SIZE);
 		expect(encryptedLength(CHUNK_SIZE)).toBe(14 + 2 + CHUNK_SIZE + TAG_SIZE);
 		expect(encryptedLength(CHUNK_SIZE + 1)).toBe(14 + 2 + CHUNK_SIZE + 1 + 2 * TAG_SIZE);
+	});
+
+	it('C9: plaintextLength inverts encryptedLength across boundaries and key id lengths', () => {
+		const sizes = [0, 1, CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 1, 10 * 1024 * 1024];
+		for (const keyIdLength of [1, 2, 255]) {
+			for (const size of sizes) {
+				const objectSize = encryptedLength(size, keyIdLength);
+				const restored = plaintextLength(objectSize, keyIdLength);
+				expect(restored, `plaintext length for ${size} bytes and key id length ${keyIdLength}`).toBe(size);
+				expect(encryptedLength(restored as number, keyIdLength)).toBe(objectSize);
+			}
+		}
+	});
+
+	it('C10: plaintextLength rejects object sizes that match no chunk layout', () => {
+		for (const keyIdLength of [1, 2, 255]) {
+			const header = 14 + keyIdLength;
+			const invalidCipherLengths = [
+				0,
+				1,
+				TAG_SIZE - 1,
+				ENCRYPTED_CHUNK_SIZE + 1,
+				ENCRYPTED_CHUNK_SIZE + TAG_SIZE,
+				2 * ENCRYPTED_CHUNK_SIZE + 1,
+			];
+			for (const cipherLength of invalidCipherLengths) {
+				expect(
+					plaintextLength(header + cipherLength, keyIdLength),
+					`cipher length ${cipherLength} with key id length ${keyIdLength}`,
+				).toBeNull();
+			}
+			expect(plaintextLength(-1, keyIdLength)).toBeNull();
+			expect(plaintextLength(1.5, keyIdLength)).toBeNull();
+		}
+		expect(plaintextLength(20, 0)).toBeNull();
+		expect(plaintextLength(20, 256)).toBeNull();
 	});
 });

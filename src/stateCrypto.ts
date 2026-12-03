@@ -18,7 +18,10 @@ export const ENCRYPTED_CHUNK_SIZE = CHUNK_SIZE + TAG_SIZE;
 export const NONCE_PREFIX_SIZE = 8;
 export const HEADER_BASE_LENGTH = 4 + 1 + 1 + NONCE_PREFIX_SIZE;
 export const DEFAULT_KEY_ID = 'k1';
+// Configured key ids stay short, but the object header stores the length in one
+// byte, so a header can carry any key id length up to 255.
 export const MAX_KEY_ID_LENGTH = 32;
+export const MAX_HEADER_KEY_ID_LENGTH = 255;
 export const MAX_CHUNKS = 0xffffffff;
 
 const KEY_ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
@@ -238,7 +241,7 @@ export function encryptedLength(plainLength: number, keyId: string | number = DE
 		throw new RangeError('plainLength must be a non-negative safe integer');
 	}
 	const keyIdLength = typeof keyId === 'number' ? keyId : keyId.length;
-	if (!Number.isSafeInteger(keyIdLength) || keyIdLength < 1 || keyIdLength > MAX_KEY_ID_LENGTH) {
+	if (!Number.isSafeInteger(keyIdLength) || keyIdLength < 1 || keyIdLength > MAX_HEADER_KEY_ID_LENGTH) {
 		throw new RangeError('keyId length is out of range');
 	}
 	const chunks = plainLength === 0 ? 1 : Math.ceil(plainLength / CHUNK_SIZE);
@@ -246,6 +249,25 @@ export function encryptedLength(plainLength: number, keyId: string | number = DE
 		throw new RangeError('state is too large to encrypt');
 	}
 	return HEADER_BASE_LENGTH + keyIdLength + plainLength + chunks * TAG_SIZE;
+}
+
+// Exact inverse of encryptedLength for a known header key id length. Returns
+// null when the object size does not match any chunk layout, which lets the
+// caller treat the object as corrupted instead of guessing a length.
+export function plaintextLength(objectSize: number, keyIdLength: number): number | null {
+	if (!Number.isSafeInteger(objectSize) || objectSize < 0) return null;
+	if (!Number.isSafeInteger(keyIdLength) || keyIdLength < 1 || keyIdLength > MAX_HEADER_KEY_ID_LENGTH) {
+		return null;
+	}
+	const cipherLength = objectSize - HEADER_BASE_LENGTH - keyIdLength;
+	if (!Number.isSafeInteger(cipherLength) || cipherLength < TAG_SIZE) return null;
+	const chunks = Math.ceil(cipherLength / ENCRYPTED_CHUNK_SIZE);
+	if (chunks < 1 || chunks > MAX_CHUNKS) return null;
+	const plainLength = cipherLength - chunks * TAG_SIZE;
+	if (!Number.isSafeInteger(plainLength) || plainLength < 0) return null;
+	const expectedChunks = plainLength === 0 ? 1 : Math.ceil(plainLength / CHUNK_SIZE);
+	if (expectedChunks !== chunks) return null;
+	return plainLength;
 }
 
 function finishOnce(observer: CryptoStreamObserver | undefined, stats: CryptoStreamStats): void {
@@ -417,7 +439,7 @@ export function decryptStream(
 				throw new StateCryptoError('Unsupported state format version', 'auth_failed');
 			}
 			const keyIdLength = pending[5];
-			if (keyIdLength < 1 || keyIdLength > MAX_KEY_ID_LENGTH) {
+			if (keyIdLength < 1 || keyIdLength > MAX_HEADER_KEY_ID_LENGTH) {
 				throw new StateCryptoError('Invalid state key id length', 'auth_failed');
 			}
 			const headerLength = HEADER_BASE_LENGTH + keyIdLength;
