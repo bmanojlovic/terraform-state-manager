@@ -7,6 +7,7 @@ import { listUsers, addUser, updateUser, deleteUser, initAdminUser } from './use
 import { getConfig, setConfig } from './configManager';
 import { Env, AuthContext } from './types';
 import { logger } from './logger';
+import { isValidProjectName } from './utils';
 import { telemetryMiddleware } from './telemetry';
 
 const app = new Hono<{ Bindings: Env }>();
@@ -33,8 +34,12 @@ const getProjectAndStatePath = (c: AuthContext, prefix: string) => {
 terraformGroup.get('/states', async (c: AuthContext) => {
 	logger.debug('Entering /states route handler');
 	try {
+		const project = c.req.query('project');
+		if (project !== undefined && !isValidProjectName(project)) {
+			return c.json({ error: 'Invalid project name' }, 400);
+		}
 		const user = c.get('user');
-		const states = await listStates(c);
+		const states = await listStates(c, project);
 		logger.debug('listStates result:', states);
 		if (user.project === 'all') {
 			return c.json(states);
@@ -165,7 +170,13 @@ backupGroup.use('/backup/*', combinedAuth, adminOnly, async (c, next) => {
 	logger.debug(`Accessing backup route: ${c.req.method} ${c.req.path}`);
 	await next();
 });
-backupGroup.get('/backup/states', async (c) => await createStatesBackup(c.env));
+backupGroup.get('/backup/states', async (c: AuthContext) => {
+	const project = c.req.query('project');
+	if (project !== undefined && !isValidProjectName(project)) {
+		return c.json({ error: 'Invalid project name' }, 400);
+	}
+	return await createStatesBackup(c.env, { project, telemetry: c.get('telemetry') });
+});
 backupGroup.get('/backup/users', async (c) => await createUsersBackupZip(c.env));
 
 app.route('/api/v1', backupGroup);

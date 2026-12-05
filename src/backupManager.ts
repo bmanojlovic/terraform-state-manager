@@ -5,8 +5,14 @@ import { decryptStream, loadKeyring, StateCryptoError } from './stateCrypto';
 import type { StateKeyring } from './stateCrypto';
 import { zipStream } from './zipStream';
 import type { ZipEntry } from './zipStream';
+import type { TelemetryRecorder } from './telemetry';
 
 const encoder = new TextEncoder();
+
+export interface StatesBackupOptions {
+	project?: string;
+	telemetry?: TelemetryRecorder;
+}
 
 function concatChunks(parts: Uint8Array[]): Uint8Array {
 	const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
@@ -71,12 +77,17 @@ async function decryptBody(keyring: StateKeyring, body: ReadableStream<Uint8Arra
 // wrote. Legacy objects pass through unchanged. Objects that cannot be
 // decrypted are left out and listed in BACKUP_ERRORS.txt without any of their
 // content.
-async function* stateEntries(env: Env, keyring: StateKeyring): AsyncGenerator<ZipEntry> {
+async function* stateEntries(env: Env, keyring: StateKeyring, project?: string): AsyncGenerator<ZipEntry> {
 	const errors: string[] = [];
 
 	let cursor: string | undefined;
 	do {
-		const objects = await env.BUCKET.list(cursor ? { cursor } : undefined);
+		// A project backup must restrict every page to the project prefix,
+		// otherwise a later page would leak keys from other projects.
+		let options: R2ListOptions | undefined;
+		if (project !== undefined) options = { prefix: `${project}/` };
+		if (cursor) options = { ...(options ?? {}), cursor };
+		const objects = await env.BUCKET.list(options);
 
 		for (const object of objects.objects) {
 			const state = await env.BUCKET.get(object.key);
@@ -104,17 +115,29 @@ async function* stateEntries(env: Env, keyring: StateKeyring): AsyncGenerator<Zi
 }
 
 // Function to create a zip file containing all usable Terraform state files.
-export async function createStatesBackup(env: Env): Promise<Response> {
+// Passing a project limits the archive to that project's keys; without one the
+// whole bucket is backed up.
+export async function createStatesBackup(env: Env, options: StatesBackupOptions = {}): Promise<Response> {
+	const project = options.project;
+	// The scope is the only project-derived telemetry attribute. The project
+	// name itself must never leave the worker in exported telemetry.
+	options.telemetry?.count('tsm.backup.requests', 1, {
+		kind: 'states',
+		scope: project === undefined ? 'all' : 'project',
+	});
 	try {
 		// Load the keyring before the response starts so a bad key configuration
 		// still becomes a JSON 500 instead of a broken ZIP stream.
 		const keyring = await loadKeyring(env);
+		const filename = project === undefined
+			? 'terraform_states_backup.zip'
+			: `terraform_states_backup_${project.replace(/[^A-Za-z0-9._-]/g, '_')}.zip`;
 
-		return new Response(zipStream(stateEntries(env, keyring)), {
+		return new Response(zipStream(stateEntries(env, keyring, project)), {
 			status: 200,
 			headers: {
 				'Content-Type': 'application/zip',
-				'Content-Disposition': 'attachment; filename="terraform_states_backup.zip"',
+				'Content-Disposition': `attachment; filename="${filename}"`,
 			},
 		});
 	} catch (error) {

@@ -363,6 +363,26 @@ describe('OpenTelemetry export', () => {
 		const serverError = await call('GET', '/api/v1/states', { auth: bearer(ADMIN_TOKEN), env: ENABLED_ENV });
 		expect(serverError.status).toBe(200);
 	});
+	it('T8: the states backup counts requests by scope and never exports the project name', async () => {
+		await BUCKET.put('gamma-secret/terraform.tfstate', '{}');
+		for (const [query, scope] of [
+			['?project=gamma-secret', 'project'],
+			['', 'all'],
+		] as const) {
+			const calls = installFetch();
+			const response = await call('GET', `/api/v1/backup/states${query}`, {
+				auth: bearer(ADMIN_TOKEN),
+				env: ENABLED_ENV,
+			});
+			expect(response.status).toBe(200);
+			await response.arrayBuffer();
+			const metricsCall = calls.find((call) => call.url.endsWith('/v1/metrics'));
+			const metric = metricNamed(parsePayload(metricsCall), 'tsm.backup.requests');
+			expect(metric?.sum?.dataPoints).toHaveLength(1);
+			expect(attributesOf(metric!.sum!.dataPoints[0].attributes)).toMatchObject({ kind: 'states', scope });
+			for (const exported of calls) expect(String(exported.init?.body)).not.toContain('gamma-secret');
+		}
+	});
 });
 
 describe('telemetry exporter fetch binding', () => {

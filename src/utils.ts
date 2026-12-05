@@ -1,5 +1,12 @@
 import { logger } from './logger';
 
+// A project name is a single path segment: non-empty, not the current or parent
+// directory, and without either path separator. Callers must distinguish an
+// absent parameter (undefined) from a present but invalid one.
+export function isValidProjectName(project: string): boolean {
+  return project !== '' && project !== '.' && project !== '..' && !project.includes('/') && !project.includes('\\');
+}
+
 // Utility function to sanitize file paths
 export function sanitizePath(path: string): string {
   // Remove any '..' or '.' components to prevent directory traversal

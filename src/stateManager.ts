@@ -475,8 +475,9 @@ export async function getState(
 	}
 }
 
-// Function to list Terraform state files
-export async function listStates(c: AuthContext): Promise<string[]> {
+// Function to list Terraform state files. A project narrows the R2 listing to
+// its prefix on every page, so a prefix-sharing neighbour is never included.
+export async function listStates(c: AuthContext, project?: string): Promise<string[]> {
 	logger.debug(`Debug: Listing states`);
 	try {
 		if (!c.env.BUCKET) {
@@ -486,7 +487,10 @@ export async function listStates(c: AuthContext): Promise<string[]> {
 		const states: string[] = [];
 		let cursor: string | undefined;
 		do {
-			const objects = await c.env.BUCKET.list(cursor ? { cursor } : undefined);
+			let options: R2ListOptions | undefined;
+			if (project !== undefined) options = { prefix: `${project}/` };
+			if (cursor) options = { ...(options ?? {}), cursor };
+			const objects = await c.env.BUCKET.list(options);
 			for (const object of objects.objects) states.push(object.key);
 			cursor = objects.truncated ? objects.cursor : undefined;
 		} while (cursor);

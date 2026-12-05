@@ -224,3 +224,123 @@ describe('states backup endpoint', () => {
 		expect(centralDirectory(bytes)).toEqual([]);
 	});
 });
+
+describe('per-project states backup', () => {
+	async function seedProjects(): Promise<void> {
+		await BUCKET.put('alpha/terraform.tfstate', '{"alpha":2}');
+		await BUCKET.put('alpha/terraform.tfstate.1', '{"alpha":1}');
+		await BUCKET.put('alpha/net/terraform.tfstate', '{"net":true}');
+		await BUCKET.put('alphabet/terraform.tfstate', '{"alphabet":true}');
+		await BUCKET.put('beta/terraform.tfstate', '{"beta":true}');
+	}
+
+	async function zipNames(response: Response): Promise<string[]> {
+		const bytes = new Uint8Array(await response.arrayBuffer());
+		await JSZip.loadAsync(bytes, { checkCRC32: true });
+		return centralDirectory(bytes)
+			.map((entry) => entry.name)
+			.sort();
+	}
+
+	it('B4: ?project= returns only that project, versions included, without a prefix-sharing neighbour', async () => {
+		await seedProjects();
+		const response = await call('GET', '/api/v1/backup/states?project=alpha', { auth: bearer(ADMIN_TOKEN) });
+		expect(response.status).toBe(200);
+		expect(response.headers.get('Content-Type')).toBe('application/zip');
+		expect(response.headers.get('Content-Disposition')).toBe('attachment; filename="terraform_states_backup_alpha.zip"');
+		expect(await zipNames(response)).toEqual([
+			'alpha/net/terraform.tfstate',
+			'alpha/terraform.tfstate',
+			'alpha/terraform.tfstate.1',
+		]);
+	});
+
+	it('B5: the project backup lists R2 with the project prefix and pages past 1000 keys', async () => {
+		await seedBulk();
+		const listOptions: Array<R2ListOptions | undefined> = [];
+		const recordingBucket = new Proxy(BUCKET, {
+			get(target, property) {
+				if (property === 'list') {
+					return (options?: R2ListOptions) => {
+						listOptions.push(options);
+						return target.list(options);
+					};
+				}
+				const value = Reflect.get(target, property, target);
+				return typeof value === 'function' ? value.bind(target) : value;
+			},
+		});
+		const response = await call('GET', `/api/v1/backup/states?project=${BULK_PREFIX}`, {
+			auth: bearer(ADMIN_TOKEN),
+			env: { ...BASE_ENV, BUCKET: recordingBucket } as Env,
+		});
+		expect(response.status).toBe(200);
+		expect(await zipNames(response)).toHaveLength(BULK_COUNT);
+		expect(listOptions.length).toBeGreaterThan(1);
+		for (const options of listOptions) expect(options?.prefix).toBe(`${BULK_PREFIX}/`);
+	});
+
+	it('B6: without ?project= the backup still covers the whole bucket', async () => {
+		await seedProjects();
+		const response = await call('GET', '/api/v1/backup/states', { auth: bearer(ADMIN_TOKEN) });
+		expect(response.status).toBe(200);
+		expect(response.headers.get('Content-Disposition')).toBe('attachment; filename="terraform_states_backup.zip"');
+		expect(await zipNames(response)).toHaveLength(5);
+	});
+
+	it('B7: an invalid project name is a 400 JSON error', async () => {
+		for (const bad of ['', '..', '.', 'a/b', 'a%5Cb', '%2Fetc']) {
+			const response = await call('GET', `/api/v1/backup/states?project=${bad}`, { auth: bearer(ADMIN_TOKEN) });
+			expect(response.status, `project=${bad}`).toBe(400);
+			expect(response.headers.get('Content-Type')).toContain('application/json');
+			expect(await response.json()).toEqual({ error: 'Invalid project name' });
+		}
+	});
+
+	it('B8: an unknown project gives a valid empty archive', async () => {
+		await seedProjects();
+		const response = await call('GET', '/api/v1/backup/states?project=nosuch', { auth: bearer(ADMIN_TOKEN) });
+		expect(response.status).toBe(200);
+		expect(await zipNames(response)).toEqual([]);
+	});
+
+	it('B9: the backup stays admin-only, also for the caller own project', async () => {
+		await seedProjects();
+		const response = await call('GET', '/api/v1/backup/states?project=alpha', { auth: basic('alice', 'alice-pw') });
+		expect(response.status).toBe(403);
+	});
+	it('B10: characters outside [A-Za-z0-9._-] are replaced in the download filename', async () => {
+		const response = await call('GET', '/api/v1/backup/states?project=a%22b%20c', { auth: bearer(ADMIN_TOKEN) });
+		expect(response.status).toBe(200);
+		expect(response.headers.get('Content-Disposition')).toBe('attachment; filename="terraform_states_backup_a_b_c.zip"');
+		await response.arrayBuffer();
+	});
+});
+
+describe('state listing with ?project=', () => {
+	it('P4: the admin list honours ?project= with a prefix boundary', async () => {
+		await BUCKET.put('alpha/terraform.tfstate', '{}');
+		await BUCKET.put('alpha/terraform.tfstate.1', '{}');
+		await BUCKET.put('alphabet/terraform.tfstate', '{}');
+		await BUCKET.put('beta/terraform.tfstate', '{}');
+		const response = await call('GET', '/api/v1/states?project=alpha', { auth: bearer(ADMIN_TOKEN) });
+		expect(response.status).toBe(200);
+		expect(((await response.json()) as string[]).sort()).toEqual(['alpha/terraform.tfstate', 'alpha/terraform.tfstate.1']);
+	});
+
+	it('P5: a project user asking for another project gets an empty list, never its keys', async () => {
+		await BUCKET.put('alpha/terraform.tfstate', '{}');
+		await BUCKET.put('beta/terraform.tfstate', '{}');
+		const other = await call('GET', '/api/v1/states?project=beta', { auth: basic('alice', 'alice-pw') });
+		expect(other.status).toBe(200);
+		expect(await other.json()).toEqual([]);
+		const own = await call('GET', '/api/v1/states?project=alpha', { auth: basic('alice', 'alice-pw') });
+		expect(await own.json()).toEqual(['alpha/terraform.tfstate']);
+	});
+
+	it('P6: an invalid ?project= on the list is a 400', async () => {
+		const response = await call('GET', '/api/v1/states?project=a/b', { auth: bearer(ADMIN_TOKEN) });
+		expect(response.status).toBe(400);
+		expect(await response.json()).toEqual({ error: 'Invalid project name' });
+	});
+});

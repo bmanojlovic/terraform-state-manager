@@ -55,7 +55,7 @@ Note: All routes except `/config/init` require Basic authentication and project-
 
 ### Backup
 
-- `GET /api/v1/backup/states`: Create and download a backup of all state files
+- `GET /api/v1/backup/states`: Create and download a backup of all state files (optional `?project=<name>` for one project)
 - `GET /api/v1/backup/users`: Create and download a backup of user information
 
 Note: Health check and version endpoints are not implemented in the current version.
@@ -186,7 +186,7 @@ The `tsm-admin` CLI provides several commands for managing the Terraform State M
 
 3. State Management:
    - List states: `tsm-admin state list [--username <username>] [--project <project>]`
-   - Download all states: `tsm-admin state download [--output <path>] [--server]`. By default the CLI lists every state and downloads each one separately before writing the ZIP locally; use `--output` to choose the file (default `terraform_states_backup.zip`) and `--server` to let the Worker build the ZIP instead. The command exits with code 1 if any state could not be downloaded.
+   - Download all states: `tsm-admin state download [--output <path>] [--server] [--project <project>]`. By default the CLI lists every state and downloads each one separately before writing the ZIP locally. This is the recommended mode for nightly backups, because every request reads only one state. With `--server` the CLI asks the Worker for one per-project ZIP at a time and merges them into a single local archive; on the Workers FREE plan a large project can still exceed the CPU limit, and that project is then reported as failed. `--project` limits either mode to one project. Use `--output` to choose the file (default `terraform_states_backup.zip`). The command exits with code 1 if any state or project could not be downloaded.
 
 4. Debugging:
    - Most commands support a `--debug` flag for verbose output.
