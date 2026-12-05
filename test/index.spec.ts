@@ -158,23 +158,6 @@ describe('Terraform State Management System', () => {
     // Add more tests for user management (add user, update user, delete user)
   });
 
-  describe('Configuration Management', () => {
-    it('should get configuration', async () => {
-      const request = new IncomingRequest('http://example.com/api/v1/config');
-      request.headers.set('Authorization', `Bearer ${mockEnv.AUTH_TOKEN}`);
-
-      mockEnv.DB.first.mockResolvedValue({ value: '5' });
-
-      const ctx = createExecutionContext();
-      const response = await worker.fetch(request, mockEnv, ctx);
-      await waitOnExecutionContext(ctx);
-
-      expect(response.status).toBe(200);
-      expect(JSON.parse(await response.text())).toEqual({ maxBackups: 5 });
-    });
-
-    // Add more tests for configuration management (set configuration)
-  });
 
   // Add tests for backup functionality
 });

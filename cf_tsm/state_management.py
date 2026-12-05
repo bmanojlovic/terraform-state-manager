@@ -16,6 +16,8 @@ from .utils import BASE_URL, get_auth_header, debug_print, redact_headers
 REQUEST_TIMEOUT = 120
 # Client-side backup retries per state for transient failures.
 MAX_ATTEMPTS = 3
+# Consecutive rounds without progress before the history migration gives up.
+NO_PROGRESS_LIMIT = 3
 
 class StateManager:
     @staticmethod
@@ -53,6 +55,22 @@ class StateManager:
             help="Limit the backup to one project",
         )
 
+        migrate_parser = subparsers.add_parser(
+            "migrate-history",
+            help="Migrate legacy .N version objects into immutable history keys",
+        )
+        migrate_parser.add_argument(
+            "--limit",
+            type=int,
+            default=50,
+            help="Legacy objects to migrate per request (default: 50)",
+        )
+        migrate_parser.add_argument(
+            "--backup-output",
+            default=None,
+            help="Write a backup to this ZIP first and record a receipt",
+        )
+
     @staticmethod
     def handle_action(args):
         if args.state_action == "list":
@@ -71,6 +89,13 @@ class StateManager:
                 debug=args.debug,
             )
             if failures > 0:
+                sys.exit(1)
+        elif args.state_action == "migrate-history":
+            if StateManager.migrate_history(
+                limit=args.limit,
+                backup_output=args.backup_output,
+                debug=args.debug,
+            ) != 0:
                 sys.exit(1)
 
     @staticmethod
@@ -145,6 +170,130 @@ class StateManager:
             print(json.dumps(response.json(), indent=2))
 
     @staticmethod
+    def migrate_history(limit=50, backup_output=None, debug=False):
+        """Move legacy .N version objects into immutable history keys.
+
+        Each round migrates at most ``limit`` objects on the server and reports
+        how many legacy objects are left, so a big bucket never exceeds the R2
+        operation budget of one request. A round that cannot make progress (a
+        failing key stays present) is retried a bounded number of times.
+
+        The server only migrates objects covered by the newest backup receipt.
+        With ``backup_output`` a full backup is written first, which records
+        that receipt; a failed backup stops before any migration request.
+        """
+        if backup_output:
+            backup_failures = StateManager.download_all_states(
+                output=backup_output, debug=debug
+            )
+            if backup_failures != 0:
+                print(
+                    "Backup failed; the history migration was not started. "
+                    "Fix the backup failures and run the command again."
+                )
+                return 1
+
+        url = f"{BASE_URL}/api/v1/maintenance/history-migration"
+        headers = {
+            "Authorization": get_auth_header()
+        }
+        total_migrated = 0
+        errors = []
+        not_backed_up = []
+        no_progress_rounds = 0
+
+        while True:
+            debug_print(f"Sending request to {url}", debug)
+            debug_print(f"Headers: {redact_headers(headers)}", debug)
+            try:
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    params={"limit": limit},
+                    timeout=REQUEST_TIMEOUT,
+                )
+            except requests.RequestException as error:
+                print(f"Error migrating history: {error.__class__.__name__}")
+                return 1
+
+            debug_print(f"Response status code: {response.status_code}", debug)
+            if response.status_code == 409:
+                print(
+                    "Backup required: run tsm-admin state migrate-history "
+                    "--backup-output <file.zip>"
+                )
+                return 1
+            if response.status_code != 200:
+                print(f"Error: {response.status_code}")
+                try:
+                    print(json.dumps(response.json(), indent=2))
+                except ValueError:
+                    print(response.text)
+                return 1
+
+            try:
+                payload = response.json()
+            except ValueError:
+                print("Error migrating history: unexpected response")
+                return 1
+            if not isinstance(payload, dict):
+                print("Error migrating history: unexpected response")
+                return 1
+
+            migrated = payload.get("migrated", 0)
+            remaining = payload.get("remaining", 0)
+            if not isinstance(migrated, int) or not isinstance(remaining, int):
+                print("Error migrating history: unexpected response")
+                return 1
+            for key in payload.get("errors") or []:
+                if key not in errors:
+                    errors.append(key)
+            for key in payload.get("notBackedUp") or []:
+                if key not in not_backed_up:
+                    not_backed_up.append(key)
+
+            total_migrated += migrated
+            if remaining <= 0:
+                break
+            if migrated > 0:
+                no_progress_rounds = 0
+                continue
+
+            no_progress_rounds += 1
+            if no_progress_rounds >= NO_PROGRESS_LIMIT:
+                print(
+                    "Migration made no progress; giving up with "
+                    f"{remaining} legacy object(s) remaining."
+                )
+                for key in errors:
+                    print(f"  {key}")
+                StateManager._print_not_backed_up(not_backed_up)
+                print(f"Migrated {total_migrated} legacy object(s).")
+                return 1
+            time.sleep(2 ** no_progress_rounds)
+
+        for key in errors:
+            print(f"Failed to migrate: {key}")
+        print(f"Migrated {total_migrated} legacy history object(s).")
+        if not_backed_up:
+            StateManager._print_not_backed_up(not_backed_up)
+            return 1
+        return 0 if not errors else 1
+
+    @staticmethod
+    def _print_not_backed_up(not_backed_up):
+        if not not_backed_up:
+            return
+        print(
+            "Not backed up (no current backup receipt covers these legacy objects):"
+        )
+        for key in not_backed_up:
+            print(f"  {key}")
+        print(
+            "Run tsm-admin state download first so the next migration can cover them."
+        )
+
+    @staticmethod
     def delete_state(project, state_path, debug=False):
         url = f"{BASE_URL}/api/v1/states/{project}/{state_path}"
         headers = {
@@ -185,6 +334,34 @@ class StateManager:
         archive.writestr("MANIFEST.sha256", "".join(manifest))
         if failures:
             archive.writestr("BACKUP_ERRORS.txt", "\n".join(failures) + "\n")
+
+    @staticmethod
+    def _record_backup_receipt(headers, keys, debug=False):
+        """Record the state keys this backup stored, so the migration can trust them."""
+        url = f"{BASE_URL}/api/v1/maintenance/backup-receipt"
+        debug_print(f"Sending request to {url}", debug)
+        debug_print(f"Headers: {redact_headers(headers)}", debug)
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                json={"keys": list(keys)},
+                timeout=REQUEST_TIMEOUT,
+            )
+        except requests.RequestException as error:
+            print(
+                "Backup saved, but the backup receipt was not recorded: "
+                f"{error.__class__.__name__}"
+            )
+            return False
+        debug_print(f"Response status code: {response.status_code}", debug)
+        if response.status_code != 200:
+            print(
+                "Backup saved, but the backup receipt was not recorded: "
+                f"HTTP {response.status_code}"
+            )
+            return False
+        return True
 
     @staticmethod
     def _fetch_state_keys(headers, project=None, debug=False):
@@ -282,6 +459,7 @@ class StateManager:
         stored = 0
         failures = []
         manifest = []
+        stored_keys = []
         with StateManager._temp_archive(output) as archive:
             for name in projects:
                 project_archive, failure = StateManager._fetch_project_archive(
@@ -304,6 +482,8 @@ class StateManager:
                         manifest.append(
                             f"{hashlib.sha256(body).hexdigest()}  {info.filename}\n"
                         )
+                        if info.filename != "MANIFEST.sha256":
+                            stored_keys.append(info.filename)
                         entries += 1
                         stored += 1
                 finally:
@@ -311,10 +491,16 @@ class StateManager:
                 print(f"{name}/: {entries} state(s)")
             StateManager._finish_archive(archive, manifest, failures)
 
+        receipt_failed = False
+        if not failures:
+            receipt_failed = not StateManager._record_backup_receipt(
+                headers, stored_keys, debug
+            )
+        failure_count = len(failures) + (1 if receipt_failed else 0)
         print(
-            f"Backup written to {output}: {stored} state(s), {len(failures)} failure(s)."
+            f"Backup written to {output}: {stored} state(s), {failure_count} failure(s)."
         )
-        return len(failures)
+        return failure_count
 
     @staticmethod
     def download_all_states(
@@ -348,6 +534,7 @@ class StateManager:
         stored = 0
         failures = []
         manifest = []
+        stored_keys = []
         with StateManager._temp_archive(output) as archive:
             for key in keys:
                 state_url = f"{BASE_URL}/api/v1/states/{urllib.parse.quote(key, safe='/')}"
@@ -394,11 +581,19 @@ class StateManager:
                     debug_print(f"Failed to download {key}: {failure}", debug)
                     continue
                 archive.writestr(key, body)
+                if key not in ("MANIFEST.sha256", "BACKUP_ERRORS.txt"):
+                    stored_keys.append(key)
                 manifest.append(f"{hashlib.sha256(body).hexdigest()}  {key}\n")
                 stored += 1
             StateManager._finish_archive(archive, manifest, failures)
 
+        receipt_failed = False
+        if not failures:
+            receipt_failed = not StateManager._record_backup_receipt(
+                headers, stored_keys, debug
+            )
+        failure_count = len(failures) + (1 if receipt_failed else 0)
         print(
-            f"Backup written to {output}: {stored} state(s), {len(failures)} failure(s)."
+            f"Backup written to {output}: {stored} state(s), {failure_count} failure(s)."
         )
-        return len(failures)
+        return failure_count

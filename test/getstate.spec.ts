@@ -121,13 +121,15 @@ describe('GET state sends Content-Length', () => {
 		}
 	}
 
-	it('L4: version copies (.1) also carry Content-Length', async () => {
+	it('L4: history versions also carry Content-Length', async () => {
 		const first = jsonOfLength(100);
 		const second = jsonOfLength(200);
 		for (const body of [first, second]) {
 			expect((await call('POST', '/api/v1/states/alpha/terraform.tfstate', { body, env: K1_ENV })).status).toBe(200);
 		}
-		const response = await call('GET', '/api/v1/states/alpha/terraform.tfstate.1', { env: K1_ENV });
+		const listed = await BUCKET.list({ prefix: 'alpha/terraform.tfstate.history/' });
+		expect(listed.objects).toHaveLength(1);
+		const response = await call('GET', `/api/v1/states/${listed.objects[0].key}`, { env: K1_ENV });
 		expect(response.status).toBe(200);
 		expect(response.headers.get('Content-Length')).toBe('100');
 		expect(await response.text()).toBe(first);

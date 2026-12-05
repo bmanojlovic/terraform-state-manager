@@ -55,7 +55,7 @@ async function rowFor(table: 'auth' | 'locks' | 'config', column: string, value:
 }
 
 async function configValue(): Promise<string | null> {
-	const row = await rowFor('config', 'key', 'maxBackups');
+	const row = await rowFor('config', 'key', 'keepLast');
 	return row ? String(row.value) : null;
 }
 
@@ -119,7 +119,7 @@ async function resetFixtures(): Promise<void> {
 	await BUCKET.put('beta/terraform.tfstate', STATE_BETA);
 	await BUCKET.put('beta/env/prod.tfstate', STATE_BETA_PROD);
 
-	await DB.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('maxBackups', '5')").run();
+	await DB.prepare("INSERT OR REPLACE INTO config (key, value) VALUES ('keepLast', '5')").run();
 }
 
 beforeEach(async () => {
@@ -363,7 +363,7 @@ describe('C. State routes, other project (must be denied)', () => {
 				`/api/v1/states/beta${t}/terraform.tfstate`,
 				`/api/v1/lock/beta/terraform${t}.tfstate`,
 				`/api/v1/backup/states${t}`,
-				`/api/v1/config${t}`,
+				`/api/v1/config/retention${t}`,
 			]) {
 				for (const auth of [undefined, basic('alice', 'alice-pw')]) {
 					const response = await call('GET', path, { auth });
@@ -553,17 +553,17 @@ describe('F. Backup and config routes (admin only)', () => {
 		expect.soft(response.status).toBe(403);
 	});
 
-	it('F3: alice cannot change configuration and maxBackups is unchanged', async () => {
-		const response = await call('POST', '/api/v1/config', {
+	it('F3: alice cannot change the retention policy and it is unchanged', async () => {
+		const response = await call('POST', '/api/v1/config/retention', {
 			auth: basic('alice', 'alice-pw'),
-			body: { maxBackups: 1 },
+			body: { keepLast: 1 },
 		});
 		expect.soft(response.status).toBe(403);
 		expect.soft(await configValue()).toBe('5');
 	});
 
 	it('F4: alice cannot read configuration', async () => {
-		const response = await call('GET', '/api/v1/config', { auth: basic('alice', 'alice-pw') });
+		const response = await call('GET', '/api/v1/config/retention', { auth: basic('alice', 'alice-pw') });
 		expect.soft(response.status).toBe(403);
 	});
 
@@ -572,16 +572,16 @@ describe('F. Backup and config routes (admin only)', () => {
 		expect(backup.status).toBe(200);
 		expect(backup.headers.get('Content-Type')).toBe('application/zip');
 
-		const update = await call('POST', '/api/v1/config', {
+		const update = await call('POST', '/api/v1/config/retention', {
 			auth: bearer(ADMIN_TOKEN),
-			body: { maxBackups: 7 },
+			body: { keepLast: 7 },
 		});
 		expect(update.status).toBe(200);
 		expect(await configValue()).toBe('7');
 
-		const read = await call('GET', '/api/v1/config', { auth: bearer(ADMIN_TOKEN) });
+		const read = await call('GET', '/api/v1/config/retention', { auth: bearer(ADMIN_TOKEN) });
 		expect(read.status).toBe(200);
-		expect(await read.json()).toEqual({ maxBackups: 7 });
+		expect(await read.json()).toMatchObject({ keepLast: 7 });
 	});
 
 	it('F6: bob (another non-admin) cannot use backup or config routes', async () => {
@@ -591,12 +591,12 @@ describe('F. Backup and config routes (admin only)', () => {
 		const usersBackup = await call('GET', '/api/v1/backup/users', { auth: basic('bob', 'bob-pw') });
 		expect.soft(usersBackup.status).toBe(403);
 
-		const read = await call('GET', '/api/v1/config', { auth: basic('bob', 'bob-pw') });
+		const read = await call('GET', '/api/v1/config/retention', { auth: basic('bob', 'bob-pw') });
 		expect.soft(read.status).toBe(403);
 
-		const update = await call('POST', '/api/v1/config', {
+		const update = await call('POST', '/api/v1/config/retention', {
 			auth: basic('bob', 'bob-pw'),
-			body: { maxBackups: 1 },
+			body: { keepLast: 1 },
 		});
 		expect.soft(update.status).toBe(403);
 		expect.soft(await configValue()).toBe('5');
@@ -611,9 +611,9 @@ describe('F. Backup and config routes (admin only)', () => {
 		expect.soft(usersBackup.status).toBe(200);
 		expect.soft(usersBackup.headers.get('Content-Type')).toBe('application/zip');
 
-		const update = await call('POST', '/api/v1/config', {
+		const update = await call('POST', '/api/v1/config/retention', {
 			auth: basic('root', 'root-pw'),
-			body: { maxBackups: 4 },
+			body: { keepLast: 4 },
 		});
 		expect.soft(update.status).toBe(200);
 		expect.soft(await configValue()).toBe('4');
@@ -623,8 +623,18 @@ describe('F. Backup and config routes (admin only)', () => {
 		const backup = await call('GET', '/api/v1/backup/states');
 		expect.soft(backup.status).toBe(401);
 
-		const config = await call('GET', '/api/v1/config');
+		const config = await call('GET', '/api/v1/config/retention');
 		expect.soft(config.status).toBe(401);
+	});
+
+	it('F9: the old maxBackups config route is gone', async () => {
+		for (const method of ['GET', 'POST'] as const) {
+			const response = await call(method, '/api/v1/config', {
+				auth: bearer(ADMIN_TOKEN),
+				body: method === 'POST' ? { maxBackups: 3 } : undefined,
+			});
+			expect.soft(response.status, method).toBe(404);
+		}
 	});
 });
 

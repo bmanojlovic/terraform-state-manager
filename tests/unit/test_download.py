@@ -55,6 +55,31 @@ class FakeServer:
         return FakeResponse(200, self.states[key])
 
 
+RECEIPT_URL = f"{BASE}/api/v1/maintenance/backup-receipt"
+
+
+class ReceiptRecorder:
+    """Stands in for requests.post: records backup receipts, answers with a status."""
+
+    def __init__(self):
+        self.calls = []
+        self.status = 200
+
+    def post(self, url, headers=None, json=None, **kwargs):
+        self.calls.append((url, json, dict(headers or {})))
+        if self.status != 200:
+            return FakeResponse(self.status, b'{"error":"x"}', {"error": "x"})
+        return FakeResponse(200, b"", {"keys": len((json or {}).get("keys", [])), "receivedAt": "2026-12-05T12:00:00.000Z"})
+
+
+@pytest.fixture(autouse=True)
+def receipts(monkeypatch):
+    # Every test gets a fake POST, so no test can reach a real server.
+    recorder = ReceiptRecorder()
+    monkeypatch.setattr(state_management.requests, "post", recorder.post)
+    return recorder
+
+
 @pytest.fixture
 def server(monkeypatch):
     def install(**kwargs):
@@ -410,3 +435,42 @@ def test_d21_server_mode_keeps_an_existing_output_when_listing_fails(monkeypatch
     out.write_bytes(b"old")
     assert StateManager.download_all_states(output=str(out), server=True) == 1
     assert out.read_bytes() == b"old"
+
+
+# --- backup receipt ----------------------------------------------------------------
+
+
+def test_d28_successful_backup_records_a_receipt_with_the_stored_keys(server, receipts, tmp_path):
+    server()
+    out = tmp_path / "b.zip"
+    assert StateManager.download_all_states(output=str(out)) == 0
+    assert len(receipts.calls) == 1
+    url, body, headers = receipts.calls[0]
+    assert url == RECEIPT_URL
+    assert headers["Authorization"] == AUTH
+    assert sorted(body["keys"]) == sorted(STATES)
+    assert set(body) == {"keys"}
+
+
+def test_d29_backup_with_failures_records_no_receipt(server, receipts, tmp_path):
+    server(failing={"alpha/terraform.tfstate.1"})
+    out = tmp_path / "b.zip"
+    assert StateManager.download_all_states(output=str(out)) == 1
+    assert receipts.calls == []
+
+
+def test_d30_a_failed_receipt_is_a_failure_but_the_archive_is_kept(server, receipts, tmp_path, capsys):
+    server()
+    receipts.status = 500
+    out = tmp_path / "b.zip"
+    assert StateManager.download_all_states(output=str(out)) == 1
+    assert sorted(n for n in read_zip(out) if n != "MANIFEST.sha256") == sorted(STATES)
+    assert "receipt" in capsys.readouterr().out.lower()
+
+
+def test_d31_server_mode_also_records_a_receipt(projects, receipts, tmp_path):
+    projects()
+    out = tmp_path / "b.zip"
+    assert StateManager.download_all_states(output=str(out), server=True) == 0
+    assert len(receipts.calls) == 1
+    assert sorted(receipts.calls[0][1]["keys"]) == sorted(STATES)

@@ -44,8 +44,8 @@ The system is built using the following components:
 
 ### Configuration Management
 
-- `GET /api/v1/config`: Retrieve current configuration
-- `POST /api/v1/config`: Update configuration
+- `GET /api/v1/config/retention`: Retrieve the effective state history retention policy (admin only)
+- `POST /api/v1/config/retention`: Update one or more retention rules (admin only)
 
 ### Initial Admin User Creation
 
@@ -57,6 +57,12 @@ Note: All routes except `/config/init` require Basic authentication and project-
 
 - `GET /api/v1/backup/states`: Create and download a backup of all state files (optional `?project=<name>` for one project)
 - `GET /api/v1/backup/users`: Create and download a backup of user information
+
+### Maintenance
+
+- `POST /api/v1/maintenance/history-migration`: Migrate legacy version objects into immutable history keys (admin only, optional `?limit=<1-1000>`, default 50). Requires a backup receipt.
+- `POST /api/v1/maintenance/backup-receipt`: Record the keys stored by a backup (admin only)
+- `GET /api/v1/maintenance/backup-receipt`: Show the newest receipt as `{"receivedAt", "keys": <count>}` (admin only)
 
 Note: Health check and version endpoints are not implemented in the current version.
 
@@ -101,6 +107,126 @@ Old keys are only used for reads. Remove an old key once no object still uses it
 The first chunk of a download is authenticated before the response starts. If a later chunk fails authentication, the response has already started with status 200, so the body ends early and is not valid state JSON; unauthenticated bytes are never returned.
 
 Warning: losing every key loses every state. Keep a copy of every key outside Cloudflare.
+
+## State history
+
+R2 has no rename, so the old versioning scheme shifted the current state into `.1` and every `.N`
+into `.N+1` on each write, which cost up to `maxBackups` full copies per write. The current scheme
+uses immutable history keys instead.
+
+Before a state object is overwritten, the Worker copies the current object once into
+
+```
+<project>/<state path>.history/<YYYYMMDDTHHMMSSmmmZ>
+```
+
+The stamp is the UTC upload time of the archived version with milliseconds, so the lexicographic
+key order is the time order. A history key is written once and never rewritten, which also makes
+incremental backups possible later. An encrypted object stays encrypted (the copy is byte-identical
+and keeps its etag).
+
+After a successful write the history is pruned by a borg-style retention policy. The policy has six
+independent rules, and a history key is kept when at least one rule selects it:
+
+| Rule | Default | Meaning |
+| --- | --- | --- |
+| `keepWithinDays` | 7 | Keep every version uploaded after `now - N days` |
+| `keepLast` | 10 | Keep the N newest versions |
+| `keepDaily` | 30 | Keep the newest version of each UTC day, for at most N days with versions |
+| `keepWeekly` | 12 | Keep the newest version of each ISO week, for at most N weeks with versions |
+| `keepMonthly` | 24 | Keep the newest version of each UTC month, for at most N months with versions |
+| `keepYearly` | 5 | Keep the newest version of each UTC year, for at most N years with versions |
+
+The period rules follow `borg prune`: they walk from newest to oldest, keep the first version of each
+new period, and stop after N new keeps. A version that an earlier rule already keeps still marks its
+period but does not use up a slot. If a rule reaches the oldest version before it has N keeps, that
+oldest version is kept as well. A state that changes rarely therefore keeps a small but long
+history, and many applies on one day cannot evict the versions from previous days.
+
+A history key without a parseable stamp is always kept. A policy with all six rules at zero keeps
+everything, so setting every rule to zero through the API is rejected. Archiving is always enabled.
+The old `maxBackups` setting and the `/api/v1/config` route are gone.
+
+One write costs one `get`, one history `put`, one state `put`, one history `list` and at most one
+batched history `delete`, no matter how many versions are kept.
+
+### Retention configuration
+
+`GET /api/v1/config/retention` returns the effective policy, filling missing or unparsable rows with
+the defaults above:
+
+```bash
+curl -H "Authorization: Bearer $TSM_AUTH_TOKEN" \
+  https://tsm.example.com/api/v1/config/retention
+```
+
+`POST /api/v1/config/retention` takes a JSON object with at least one known rule. Every value must be
+a non-negative integer, and the update is merged with the current policy. Unknown keys, arrays,
+empty objects, non-numbers, negative or fractional numbers and a merged policy that is all zero
+return `400 {"error":"Invalid retention"}`. A successful update returns
+`200 {"message":"Retention updated successfully"}`.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TSM_AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"keepLast": 20, "keepDaily": 14, "keepYearly": 0}' \
+  https://tsm.example.com/api/v1/config/retention
+```
+
+Both endpoints are admin only. The CLI wraps them:
+
+```bash
+tsm-admin config retention
+tsm-admin config retention --keep-last 20 --keep-daily 14 --keep-yearly 0
+```
+
+Without flags the command prints the effective policy as JSON. With flags it posts only the rules
+given on the command line and exits with code 1 if the server rejects the update.
+
+A version is read by its history key, for example
+`GET /api/v1/states/<project>/<state path>.history/20261205T112233123Z`; `tsm-admin state list
+--project <project>` shows them. The old `<state path>.<N>` names are not an alias: they only exist
+as legacy objects until the migration below has run. `DELETE` of a state removes the current object, every history object
+and every legacy `.N` copy of that state, but not neighbours that merely share the prefix (for
+example `<state>.bak.tfstate` or `<state>2`).
+
+Paths that contain a `.history/` segment are reserved for the Worker: `POST` and `DELETE` of such a
+path return `400 {"error":"Reserved state path"}` before anything is read or written. `GET` stays
+allowed, and `projectAuth` scopes it to the project, so the project's users can read the history.
+The states list and the admin backup include history objects.
+
+Deployments that used the old rotation can still have legacy `.N` objects. They stay readable, but
+they are not history. A one-time admin endpoint moves them into history keys, keeping `.1` newest
+and `.10` oldest and making each copy byte-identical:
+
+```
+POST /api/v1/maintenance/history-migration?limit=50
+```
+
+The migration is gated on a backup receipt. A successful `tsm-admin state download` records which
+objects it stored through the admin `POST /api/v1/maintenance/backup-receipt` endpoint. The Worker
+only migrates a legacy key that appears in the newest receipt and whose R2 upload time is not newer
+than the receipt. A state changed after the backup is therefore never deleted. Without a receipt
+the migration returns `409 {"error":"Backup required"}` and touches nothing in R2. `GET
+/api/v1/maintenance/backup-receipt` returns `{"receivedAt": ..., "keys": <count>}` or `404
+{"error":"No backup receipt"}`.
+
+`limit` is an integer from 1 to 1000 (default 50) and bounds the work per request, because the
+Workers FREE plan allows 1000 R2 operations per request. Only covered keys count against the limit.
+The response is `{"migrated": <keys done in this call>, "remaining": <covered legacy keys still
+present>, "errors": [<keys that failed>], "notBackedUp": [<legacy keys the receipt does not
+cover>]}`. Run it until `remaining` is 0. Keys in `notBackedUp` are left alone and must be backed up
+first. The CLI loops for you and can take the backup first:
+
+```bash
+tsm-admin state migrate-history [--backup-output backup.zip] [--limit 50]
+```
+
+With `--backup-output` the command runs a full backup to that path first. A failed backup, or a
+backup whose receipt could not be recorded, stops the command before any migration request. Without
+`--backup-output` it uses the receipt already stored on the server, for example from an earlier
+download. The command exits with code 1 on a missing receipt, on keys in `notBackedUp`, or when any
+object could not be migrated.
 
 ## Setup and Deployment
 
@@ -181,12 +307,13 @@ The `tsm-admin` CLI provides several commands for managing the Terraform State M
    - List users: `tsm-admin user list`
 
 2. Configuration Management:
-   - Get current configuration: `tsm-admin config get`
-   - Set configuration: `tsm-admin config set --max-backups <number>`
+   - Get the retention policy: `tsm-admin config retention`
+   - Set retention rules: `tsm-admin config retention --keep-within-days <n> --keep-last <n> --keep-daily <n> --keep-weekly <n> --keep-monthly <n> --keep-yearly <n>`
 
 3. State Management:
    - List states: `tsm-admin state list [--username <username>] [--project <project>]`
-   - Download all states: `tsm-admin state download [--output <path>] [--server] [--project <project>]`. By default the CLI lists every state and downloads each one separately before writing the ZIP locally. This is the recommended mode for nightly backups, because every request reads only one state. With `--server` the CLI asks the Worker for one per-project ZIP at a time and merges them into a single local archive; on the Workers FREE plan a large project can still exceed the CPU limit, and that project is then reported as failed. `--project` limits either mode to one project. Use `--output` to choose the file (default `terraform_states_backup.zip`). The command exits with code 1 if any state or project could not be downloaded.
+   - Download all states: `tsm-admin state download [--output <path>] [--server] [--project <project>]`. By default the CLI lists every state and downloads each one separately before writing the ZIP locally. This is the recommended mode for nightly backups, because every request reads only one state. With `--server` the CLI asks the Worker for one per-project ZIP at a time and merges them into a single local archive; on the Workers FREE plan a large project can still exceed the CPU limit, and that project is then reported as failed. `--project` limits either mode to one project. Use `--output` to choose the file (default `terraform_states_backup.zip`). A successful backup records a backup receipt on the server, which the history migration requires; if the receipt cannot be recorded the archive is kept but the command exits with code 1. The command also exits with code 1 if any state or project could not be downloaded.
+   - Migrate legacy versions: `tsm-admin state migrate-history [--backup-output <path>] [--limit <1-1000>]`. This calls the admin migration endpoint until no covered legacy `.N` object remains. With `--backup-output` it first writes a full backup to that ZIP and records its receipt. It exits with code 1 if the backup fails, the server requires a backup, any key is not covered by the receipt, or any object could not be migrated.
 
 4. Debugging:
    - Most commands support a `--debug` flag for verbose output.

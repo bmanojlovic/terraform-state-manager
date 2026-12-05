@@ -383,6 +383,21 @@ describe('OpenTelemetry export', () => {
 			for (const exported of calls) expect(String(exported.init?.body)).not.toContain('gamma-secret');
 		}
 	});
+	it('T9: archiving the previous version into history is counted without exporting keys', async () => {
+		installFetch();
+		await call('POST', '/api/v1/states/alpha/hist-secret.tfstate', { auth: bearer(ADMIN_TOKEN), body: '{"v":1}', env: ENABLED_ENV });
+		const calls = installFetch();
+		const response = await call('POST', '/api/v1/states/alpha/hist-secret.tfstate', {
+			auth: bearer(ADMIN_TOKEN),
+			body: '{"v":2}',
+			env: ENABLED_ENV,
+		});
+		expect(response.status).toBe(200);
+		const metric = metricNamed(parsePayload(calls.find((call) => call.url.endsWith('/v1/metrics'))), 'tsm.history.ops');
+		const points = metric!.sum!.dataPoints.map((point) => attributesOf(point.attributes));
+		expect(points).toContainEqual(expect.objectContaining({ op: 'archive', outcome: 'ok' }));
+		for (const exported of calls) expect(String(exported.init?.body)).not.toContain('hist-secret');
+	});
 });
 
 describe('telemetry exporter fetch binding', () => {

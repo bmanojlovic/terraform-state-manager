@@ -258,12 +258,15 @@ describe('Encryption at rest (E)', () => {
 			})).status).toBe(200);
 		}
 
-		const copy = await rawObject('alpha/terraform.tfstate.1');
+		const historyKeys = (await BUCKET.list({ prefix: 'alpha/terraform.tfstate.history/' })).objects.map((o) => o.key);
+		expect(historyKeys).toHaveLength(1);
+		expect(await rawObject('alpha/terraform.tfstate.1')).toBeNull();
+		const copy = await rawObject(historyKeys[0]);
 		expect(copy).not.toBeNull();
 		expect(new TextDecoder().decode(copy!.subarray(0, 4))).toBe('TSM1');
 		expect(new TextDecoder().decode(copy!)).not.toContain(first);
 
-		const readCopy = await call('GET', '/api/v1/states/alpha/terraform.tfstate.1', {
+		const readCopy = await call('GET', `/api/v1/states/${historyKeys[0]}`, {
 			auth: basic('alice', 'alice-pw'),
 			env: K1_ENV,
 		});
@@ -291,7 +294,9 @@ describe('Encryption at rest (E)', () => {
 		expect(response.status).toBe(200);
 		const zip = await JSZip.loadAsync(new Uint8Array(await response.arrayBuffer()));
 		expect(await zip.file('alpha/terraform.tfstate')!.async('string')).toBe(current);
-		expect(await zip.file('alpha/terraform.tfstate.1')!.async('string')).toBe(previous);
+		const historyEntries = zip.file(/^alpha\/terraform\.tfstate\.history\//);
+		expect(historyEntries).toHaveLength(1);
+		expect(await historyEntries[0].async('string')).toBe(previous);
 		expect(await zip.file('alpha/legacy.tfstate')!.async('string')).toBe(legacy);
 	});
 

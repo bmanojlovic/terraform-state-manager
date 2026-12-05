@@ -1,10 +1,18 @@
 import { Hono, Next } from 'hono';
 import { cors } from 'hono/cors';
 import { getState, setState, deleteState, listStates } from './stateManager';
+import {
+	getBackupReceipt,
+	isHistoryKey,
+	migrateHistory,
+	parseBackupReceiptBody,
+	storeBackupReceipt,
+	summarizeBackupReceipt,
+} from './stateHistory';
 import { acquireLock, releaseLock, getLockInfo } from './lockManager';
 import { projectAuth, combinedAuth, adminOnly, requireBootstrapToken } from './authMiddleware';
 import { listUsers, addUser, updateUser, deleteUser, initAdminUser } from './userManager';
-import { getConfig, setConfig } from './configManager';
+import { getRetention, parseRetentionUpdate, setRetention } from './configManager';
 import { Env, AuthContext } from './types';
 import { logger } from './logger';
 import { isValidProjectName } from './utils';
@@ -61,6 +69,11 @@ terraformGroup.get('/states/:projectName/*', async (c: AuthContext) => {
 
 terraformGroup.post('/states/:projectName/*', async (c: AuthContext) => {
 	const { projectName, statePath } = getProjectAndStatePath(c, 'states');
+	// The history namespace is written by the worker only. Reject before the
+	// request body is read or any object is touched.
+	if (isHistoryKey(`${projectName}/${statePath}`)) {
+		return c.json({ error: 'Reserved state path' }, 400);
+	}
 	// Stream the request body straight to R2 instead of buffering with .text().
 	return await setState(projectName, statePath, c.req.raw.body, c.env, {
 		telemetry: c.get('telemetry'),
@@ -70,6 +83,9 @@ terraformGroup.post('/states/:projectName/*', async (c: AuthContext) => {
 
 terraformGroup.delete('/states/:projectName/*', async (c: AuthContext) => {
 	const { projectName, statePath } = getProjectAndStatePath(c, 'states');
+	if (isHistoryKey(`${projectName}/${statePath}`)) {
+		return c.json({ error: 'Reserved state path' }, 400);
+	}
 	return await deleteState(projectName, statePath, c.env);
 });
 
@@ -144,21 +160,37 @@ import { createStatesBackup, createUsersBackupZip } from './backupManager';
 
 // Configuration routes
 const configGroup = new Hono<{ Bindings: Env }>();
-configGroup.use('/config', combinedAuth, adminOnly, async (c, next) => {
-	logger.debug(`Accessing configuration management route: ${c.req.method} ${c.req.path}`);
+// The retention policy lives in the D1 config table, one row per rule.
+configGroup.use('/config/retention', combinedAuth, adminOnly, async (c, next) => {
+	logger.debug(`Accessing retention configuration route: ${c.req.method} ${c.req.path}`);
 	await next();
 });
-configGroup.get('/config', async (c) => {
-	const config = await getConfig(c.env);
-	return c.json(config);
+configGroup.get('/config/retention', async (c) => {
+	const policy = await getRetention(c.env);
+	return c.json(policy);
 });
-configGroup.post('/config', async (c) => {
-	const body = await c.req.json();
-	if (typeof body.maxBackups === 'number' && body.maxBackups > 0) {
-		await setConfig({ maxBackups: body.maxBackups }, c.env);
-		return c.json({ message: 'Configuration updated successfully' }, 200);
-	} else {
-		return c.json({ error: 'Invalid configuration' }, 400);
+configGroup.post('/config/retention', async (c) => {
+	let body: unknown;
+	try {
+		body = await c.req.json();
+	} catch {
+		return c.json({ error: 'Invalid retention' }, 400);
+	}
+	const update = parseRetentionUpdate(body);
+	if (!update) {
+		return c.json({ error: 'Invalid retention' }, 400);
+	}
+	try {
+		const current = await getRetention(c.env);
+		const merged = { ...current, ...update };
+		if (Object.values(merged).every((value) => value === 0)) {
+			return c.json({ error: 'Invalid retention' }, 400);
+		}
+		await setRetention(update, c.env);
+		return c.json({ message: 'Retention updated successfully' }, 200);
+	} catch (error) {
+		logger.error('Error updating retention policy:', error);
+		return c.json({ error: 'Error updating retention policy' }, 500);
 	}
 });
 
@@ -180,6 +212,79 @@ backupGroup.get('/backup/states', async (c: AuthContext) => {
 backupGroup.get('/backup/users', async (c) => await createUsersBackupZip(c.env));
 
 app.route('/api/v1', backupGroup);
+
+// Maintenance routes
+const maintenanceGroup = new Hono<{ Bindings: Env }>();
+maintenanceGroup.use('/maintenance/*', combinedAuth, adminOnly, async (c, next) => {
+	logger.debug(`Accessing maintenance route: ${c.req.method} ${c.req.path}`);
+	await next();
+});
+
+// One-time migration of the legacy ".N" version objects into immutable history
+// keys. Batched so one request stays inside the R2 operation budget.
+maintenanceGroup.post('/maintenance/history-migration', async (c: AuthContext) => {
+	const rawLimit = c.req.query('limit');
+	let limit = 50;
+	if (rawLimit !== undefined) {
+		if (!/^[0-9]+$/.test(rawLimit)) {
+			return c.json({ error: 'Invalid limit' }, 400);
+		}
+		limit = Number(rawLimit);
+		if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+			return c.json({ error: 'Invalid limit' }, 400);
+		}
+	}
+	try {
+		// No receipt means no proof that the legacy objects were backed up, so
+		// the migration must not touch R2 at all.
+		const receipt = await getBackupReceipt(c.env.DB);
+		if (!receipt) {
+			return c.json({ error: 'Backup required' }, 409);
+		}
+		const result = await migrateHistory(c.env.BUCKET, limit, receipt, c.get('telemetry'));
+		return c.json(result);
+	} catch (error) {
+		logger.error('Error migrating state history:', error);
+		return c.json({ error: 'Error migrating state history' }, 500);
+	}
+});
+
+// The newest successful `tsm-admin state download` records which objects it
+// stored. The migration only moves keys covered by this receipt.
+maintenanceGroup.post('/maintenance/backup-receipt', async (c: AuthContext) => {
+	let body: unknown;
+	try {
+		body = await c.req.json();
+	} catch {
+		return c.json({ error: 'Invalid backup receipt' }, 400);
+	}
+	const keys = parseBackupReceiptBody(body);
+	if (!keys) {
+		return c.json({ error: 'Invalid backup receipt' }, 400);
+	}
+	try {
+		const receipt = await storeBackupReceipt(c.env.DB, keys);
+		return c.json(summarizeBackupReceipt(receipt), 200);
+	} catch (error) {
+		logger.error('Error storing the backup receipt:', error);
+		return c.json({ error: 'Error storing the backup receipt' }, 500);
+	}
+});
+
+maintenanceGroup.get('/maintenance/backup-receipt', async (c: AuthContext) => {
+	try {
+		const receipt = await getBackupReceipt(c.env.DB);
+		if (!receipt) {
+			return c.json({ error: 'No backup receipt' }, 404);
+		}
+		return c.json(summarizeBackupReceipt(receipt));
+	} catch (error) {
+		logger.error('Error reading the backup receipt:', error);
+		return c.json({ error: 'Error reading the backup receipt' }, 500);
+	}
+});
+
+app.route('/api/v1', maintenanceGroup);
 
 // Initial admin user creation route. Only the deployment owner's Bearer AUTH_TOKEN may call it.
 app.post('/config/init', requireBootstrapToken, initAdminUser);

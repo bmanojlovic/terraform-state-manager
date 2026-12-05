@@ -1,8 +1,13 @@
 import { Env, AuthContext } from './types';
-import { getConfig } from './configManager';
+import { getRetention } from './configManager';
 import { sanitizePath } from './utils';
 import { logger } from './logger';
 import type { TelemetryAttributes, TelemetryRecorder } from './telemetry';
+import {
+	archiveCurrentVersion,
+	deleteStateObjects,
+	pruneHistory,
+} from './stateHistory';
 import {
 	CHUNK_SIZE,
 	ENCRYPTED_CHUNK_SIZE,
@@ -296,6 +301,146 @@ function prependFirstChunk(
 	});
 }
 
+// Read one object through the normal read path. Returns null when the object
+// does not exist, so the caller can try the ".N" history alias.
+async function readStateObject(
+	bucket: R2Bucket,
+	objectKey: string,
+	keyring: StateKeyring,
+	telemetry: TelemetryRecorder | undefined,
+	onChanged: () => Promise<Response>,
+): Promise<Response | null> {
+	// Read the header first. A ranged get is cheap, and the first four bytes
+	// decide whether the object is legacy plaintext or TSM1 ciphertext.
+	let headerObject: R2ObjectBody | null;
+	try {
+		headerObject = await bucket.get(objectKey, {
+			range: { offset: 0, length: HEADER_READ_LENGTH },
+		});
+	} catch {
+		// A range request is not supported everywhere (for example on an empty
+		// object in some local runtimes). Fall back to one normal get.
+		const object = await bucket.get(objectKey);
+		if (!object) return null;
+		return await getStateFromBufferedObject(object, keyring, telemetry, objectKey);
+	}
+
+	if (!headerObject) return null;
+
+	if (typeof (headerObject as { arrayBuffer?: unknown }).arrayBuffer !== 'function') {
+		return await getStateFromBufferedObject(headerObject, keyring, telemetry, objectKey);
+	}
+
+	const headerBytes = new Uint8Array(await headerObject.arrayBuffer());
+
+	if (!startsWithMagic(headerBytes)) {
+		// Legacy plaintext: hand the R2 body to the response untouched, so no
+		// JavaScript runs per chunk on large objects.
+		const startedMs = Date.now();
+		const object = await getSameVersion(bucket, objectKey, headerObject.etag);
+		if (object === CHANGED) return onChanged();
+		if (!object) return null;
+		const attributes: TelemetryAttributes = {
+			key_id: 'none',
+			outcome: 'legacy',
+			bytes: object.size,
+			chunks: 0,
+			path: 'native',
+		};
+		await withSpan(telemetry, DECRYPT_SPAN, attributes, async () => undefined);
+		recordCryptoOp(telemetry, 'decrypt', 'legacy', 'none', startedMs, 'native');
+		telemetry?.count('tsm.crypto.legacy_reads', 1);
+		return new Response(object.body, {
+			headers: {
+				'Content-Type': 'application/json',
+				'Content-Length': String(object.size),
+			},
+		});
+	}
+
+	const keyIdLength = headerBytes.byteLength >= 6 ? headerBytes[5] : 0;
+	const object = await getSameVersion(bucket, objectKey, headerObject.etag);
+	if (object === CHANGED) return onChanged();
+	if (!object) return null;
+
+	const startedMs = Date.now();
+	const plainLength = plaintextLength(object.size, keyIdLength);
+	if (plainLength === null) {
+		const cryptoError = new StateCryptoError('State decryption failed', 'auth_failed');
+		const keyId = keyring.keyId ?? 'none';
+		recordCryptoOp(telemetry, 'decrypt', 'auth_failed', keyId, startedMs, 'decrypt');
+		await recordFailureSpan(
+			telemetry,
+			DECRYPT_SPAN,
+			{ key_id: keyId, outcome: 'auth_failed', path: 'decrypt' },
+			cryptoError,
+		);
+		logger.error(`Error decrypting state for ${objectKey}: auth_failed`);
+		return decryptionFailedResponse();
+	}
+
+	// Decrypt and authenticate the first chunk before returning a 200. A bad
+	// key, a bad header or a tampered first chunk therefore becomes a proper
+	// JSON 500 instead of a broken successful response.
+	const attributes: TelemetryAttributes = {
+		key_id: keyring.keyId ?? 'none',
+		outcome: 'ok',
+		path: 'decrypt',
+	};
+	let headerInfo: CryptoHeaderInfo | undefined;
+	const transform = decryptStream(keyring, {
+		onHeader(info) {
+			headerInfo = info;
+		},
+	});
+	// Keep the source-to-transform pump handled: a transform error must not
+	// leave an unhandled rejection while the reader reports the same error.
+	void (object.body as ReadableStream<Uint8Array>).pipeTo(transform.writable).catch(() => undefined);
+	const reader = transform.readable.getReader();
+
+	let primed: ReadableStreamReadResult<Uint8Array>;
+	try {
+		primed = await withSpan(telemetry, DECRYPT_SPAN, attributes, () => reader.read());
+	} catch (error) {
+		await reader.cancel(error).catch(() => undefined);
+		const cryptoError =
+			error instanceof StateCryptoError ? error : new StateCryptoError('State decryption failed', 'auth_failed');
+		attributes.key_id = cryptoError.keyId ?? keyring.keyId ?? 'none';
+		attributes.outcome = cryptoError.outcome;
+		recordCryptoOp(telemetry, 'decrypt', cryptoError.outcome, String(attributes.key_id), startedMs, 'decrypt');
+		logger.error(`Error decrypting state for ${objectKey}: ${cryptoError.outcome}`);
+		if (cryptoError.outcome === 'no_key') return missingKeyResponse();
+		return decryptionFailedResponse();
+	}
+
+	const stats = decryptStats(headerInfo, object.size, keyring, primed.value);
+	attributes.key_id = stats.keyId;
+	attributes.outcome = stats.outcome;
+	attributes.bytes = stats.bytes;
+	attributes.chunks = stats.chunks;
+	recordCryptoOp(telemetry, 'decrypt', stats.outcome, stats.keyId, startedMs, 'decrypt');
+	if (stats.outcome === 'legacy') {
+		telemetry?.count('tsm.crypto.legacy_reads', 1);
+	}
+
+	// A FixedLengthStream makes the announced length part of the stream
+	// contract: workerd errors the body if fewer bytes arrive, and a failure
+	// in a later chunk can therefore no longer look like a valid 200 body.
+	const fixedLength = new FixedLengthStream(plainLength);
+	const plainBody = primed.done ? null : prependFirstChunk(primed.value, reader);
+	if (plainBody) {
+		void plainBody.pipeTo(fixedLength.writable).catch(() => undefined);
+	} else {
+		void fixedLength.writable.close().catch(() => undefined);
+	}
+	return new Response(fixedLength.readable, {
+		headers: {
+			'Content-Type': 'application/json',
+			'Content-Length': String(plainLength),
+		},
+	});
+}
+
 // Function to retrieve a Terraform state file
 export async function getState(
 	projectName: string,
@@ -322,150 +467,14 @@ export async function getState(
 		return invalidKeyResponse();
 	}
 
+	const changed = () => retryChangedRead(projectName, statePath, env, options, fullStateName);
+
 	try {
-		// Read the header first. A ranged get is cheap, and the first four bytes
-		// decide whether the object is legacy plaintext or TSM1 ciphertext.
-		let headerObject: R2ObjectBody | null;
-		try {
-			headerObject = await env.BUCKET.get(sanitizedStateName, {
-				range: { offset: 0, length: HEADER_READ_LENGTH },
-			});
-		} catch {
-			// A range request is not supported everywhere (for example on an empty
-			// object in some local runtimes). Fall back to one normal get.
-			const object = await env.BUCKET.get(sanitizedStateName);
-			if (!object) {
-				logger.debug(`Debug: State not found for ${fullStateName}`);
-				return stateNotFoundResponse();
-			}
-			return await getStateFromBufferedObject(object, keyring, telemetry, sanitizedStateName);
-		}
+		const direct = await readStateObject(env.BUCKET, sanitizedStateName, keyring, telemetry, changed);
+		if (direct) return direct;
 
-		if (!headerObject) {
-			logger.debug(`Debug: State not found for ${fullStateName}`);
-			return stateNotFoundResponse();
-		}
-
-		if (typeof (headerObject as { arrayBuffer?: unknown }).arrayBuffer !== 'function') {
-			return await getStateFromBufferedObject(headerObject, keyring, telemetry, sanitizedStateName);
-		}
-
-		const headerBytes = new Uint8Array(await headerObject.arrayBuffer());
-
-		if (!startsWithMagic(headerBytes)) {
-			// Legacy plaintext: hand the R2 body to the response untouched, so no
-			// JavaScript runs per chunk on large objects.
-			const startedMs = Date.now();
-			const object = await getSameVersion(env.BUCKET, sanitizedStateName, headerObject.etag);
-			if (object === CHANGED) return retryChangedRead(projectName, statePath, env, options, fullStateName);
-			if (!object) {
-				logger.debug(`Debug: State not found for ${fullStateName}`);
-				return stateNotFoundResponse();
-			}
-			const attributes: TelemetryAttributes = {
-				key_id: 'none',
-				outcome: 'legacy',
-				bytes: object.size,
-				chunks: 0,
-				path: 'native',
-			};
-			await withSpan(telemetry, DECRYPT_SPAN, attributes, async () => undefined);
-			recordCryptoOp(telemetry, 'decrypt', 'legacy', 'none', startedMs, 'native');
-			telemetry?.count('tsm.crypto.legacy_reads', 1);
-			return new Response(object.body, {
-				headers: {
-					'Content-Type': 'application/json',
-					'Content-Length': String(object.size),
-				},
-			});
-		}
-
-		const keyIdLength = headerBytes.byteLength >= 6 ? headerBytes[5] : 0;
-		const object = await getSameVersion(env.BUCKET, sanitizedStateName, headerObject.etag);
-		if (object === CHANGED) return retryChangedRead(projectName, statePath, env, options, fullStateName);
-		if (!object) {
-			logger.debug(`Debug: State not found for ${fullStateName}`);
-			return stateNotFoundResponse();
-		}
-
-		const startedMs = Date.now();
-		const plainLength = plaintextLength(object.size, keyIdLength);
-		if (plainLength === null) {
-			const cryptoError = new StateCryptoError('State decryption failed', 'auth_failed');
-			const keyId = keyring.keyId ?? 'none';
-			recordCryptoOp(telemetry, 'decrypt', 'auth_failed', keyId, startedMs, 'decrypt');
-			await recordFailureSpan(
-				telemetry,
-				DECRYPT_SPAN,
-				{ key_id: keyId, outcome: 'auth_failed', path: 'decrypt' },
-				cryptoError,
-			);
-			logger.error(`Error decrypting state for ${sanitizedStateName}: auth_failed`);
-			return decryptionFailedResponse();
-		}
-
-		// Decrypt and authenticate the first chunk before returning a 200. A bad
-		// key, a bad header or a tampered first chunk therefore becomes a proper
-		// JSON 500 instead of a broken successful response.
-		const attributes: TelemetryAttributes = {
-			key_id: keyring.keyId ?? 'none',
-			outcome: 'ok',
-			path: 'decrypt',
-		};
-		let headerInfo: CryptoHeaderInfo | undefined;
-		const transform = decryptStream(keyring, {
-			onHeader(info) {
-				headerInfo = info;
-			},
-		});
-		// Keep the source-to-transform pump handled: a transform error must not
-		// leave an unhandled rejection while the reader reports the same error.
-		void (object.body as ReadableStream<Uint8Array>).pipeTo(transform.writable).catch(() => undefined);
-		const reader = transform.readable.getReader();
-
-		let primed: ReadableStreamReadResult<Uint8Array>;
-		try {
-			primed = await withSpan(telemetry, DECRYPT_SPAN, attributes, () => reader.read());
-		} catch (error) {
-			await reader.cancel(error).catch(() => undefined);
-			const cryptoError =
-				error instanceof StateCryptoError
-					? error
-					: new StateCryptoError('State decryption failed', 'auth_failed');
-			attributes.key_id = cryptoError.keyId ?? keyring.keyId ?? 'none';
-			attributes.outcome = cryptoError.outcome;
-			recordCryptoOp(telemetry, 'decrypt', cryptoError.outcome, String(attributes.key_id), startedMs, 'decrypt');
-			logger.error(`Error decrypting state for ${sanitizedStateName}: ${cryptoError.outcome}`);
-			if (cryptoError.outcome === 'no_key') return missingKeyResponse();
-			return decryptionFailedResponse();
-		}
-
-		const stats = decryptStats(headerInfo, object.size, keyring, primed.value);
-		attributes.key_id = stats.keyId;
-		attributes.outcome = stats.outcome;
-		attributes.bytes = stats.bytes;
-		attributes.chunks = stats.chunks;
-		recordCryptoOp(telemetry, 'decrypt', stats.outcome, stats.keyId, startedMs, 'decrypt');
-		if (stats.outcome === 'legacy') {
-			telemetry?.count('tsm.crypto.legacy_reads', 1);
-		}
-
-		// A FixedLengthStream makes the announced length part of the stream
-		// contract: workerd errors the body if fewer bytes arrive, and a failure
-		// in a later chunk can therefore no longer look like a valid 200 body.
-		const fixedLength = new FixedLengthStream(plainLength);
-		const plainBody = primed.done ? null : prependFirstChunk(primed.value, reader);
-		if (plainBody) {
-			void plainBody.pipeTo(fixedLength.writable).catch(() => undefined);
-		} else {
-			void fixedLength.writable.close().catch(() => undefined);
-		}
-		return new Response(fixedLength.readable, {
-			headers: {
-				'Content-Type': 'application/json',
-				'Content-Length': String(plainLength),
-			},
-		});
+		logger.debug(`Debug: State not found for ${fullStateName}`);
+		return stateNotFoundResponse();
 	} catch (error) {
 		logger.error(`Error getting state for ${fullStateName}:`, error);
 		return new Response(JSON.stringify({ error: 'Error getting state' }), {
@@ -534,13 +543,18 @@ export async function setState(
 	}
 
 	try {
-		await rotateBackups(sanitizedStateName, env);
+		const policy = await getRetention(env);
+		const now = new Date();
+		// Archive the version that is about to be overwritten exactly once. The
+		// history is pruned by the retention policy after the new state is stored.
+		const historyKeys = await archiveCurrentVersion(env.BUCKET, sanitizedStateName, telemetry);
 		const source = state ?? '';
 
 		if (!keyring.enabled) {
 			logger.error(`Warning: STATE_KEY is not set, writing plain text state for ${sanitizedStateName}`);
 			telemetry?.count('tsm.crypto.plaintext_writes', 1);
 			await env.BUCKET.put(sanitizedStateName, source);
+			await pruneHistory(env.BUCKET, historyKeys, policy, now, telemetry);
 			logger.debug(`Debug: State updated successfully for ${sanitizedStateName}`);
 			return new Response(JSON.stringify({ message: 'State updated successfully' }), {
 				status: 200,
@@ -596,6 +610,7 @@ export async function setState(
 		attributes.chunks = totalChunks;
 		attributes.outcome = 'ok';
 		recordCryptoOp(telemetry, 'encrypt', 'ok', String(attributes.key_id), startedMs);
+		await pruneHistory(env.BUCKET, historyKeys, policy, now, telemetry);
 
 		logger.debug(`Debug: State updated successfully for ${sanitizedStateName}`);
 		return new Response(JSON.stringify({ message: 'State updated successfully' }), {
@@ -611,44 +626,13 @@ export async function setState(
 	}
 }
 
-// Function to delete a Terraform state file and its backups
+// Function to delete a Terraform state file and its whole version history
 export async function deleteState(projectName: string, statePath: string, env: Env): Promise<Response> {
 	const fullStateName = `${projectName}/${statePath}`;
 	const sanitizedStateName = sanitizePath(fullStateName);
-	await env.BUCKET.delete(sanitizedStateName);
-	// Delete all backups
-	const config = await getConfig(env);
-	for (let i = 1; i <= config.maxBackups; i++) {
-		await env.BUCKET.delete(`${sanitizedStateName}.${i}`);
-	}
+	await deleteStateObjects(env.BUCKET, sanitizedStateName);
 	return new Response(JSON.stringify({ message: 'State and all backups deleted successfully' }), {
 		status: 200,
 		headers: { 'Content-Type': 'application/json' },
 	});
-}
-
-// Function to rotate backups of a Terraform state file
-async function rotateBackups(fullStateName: string, env: Env): Promise<void> {
-	const sanitizedStateName = sanitizePath(fullStateName);
-	const config = await getConfig(env);
-
-	// Delete the oldest backup if it exists
-	await env.BUCKET.delete(`${sanitizedStateName}.${config.maxBackups}`);
-
-	// Rotate existing backups
-	for (let i = config.maxBackups - 1; i > 0; i--) {
-		const oldKey = `${sanitizedStateName}.${i}`;
-		const newKey = `${sanitizedStateName}.${i + 1}`;
-		const object = await env.BUCKET.get(oldKey);
-		if (object) {
-			await env.BUCKET.put(newKey, object.body);
-			await env.BUCKET.delete(oldKey);
-		}
-	}
-
-	// Move the current state to .1
-	const currentState = await env.BUCKET.get(sanitizedStateName);
-	if (currentState) {
-		await env.BUCKET.put(`${sanitizedStateName}.1`, currentState.body);
-	}
 }

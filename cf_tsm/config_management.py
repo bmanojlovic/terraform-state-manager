@@ -1,51 +1,73 @@
 import requests
 import json
 import getpass
+import sys
 from .utils import BASE_URL, get_auth_header
 
 class ConfigManager:
     @staticmethod
     def add_parsers(subparsers):
-        subparsers.add_parser("get", help="Get current configuration")
-        set_config_parser = subparsers.add_parser("set", help="Set configuration")
-        set_config_parser.add_argument("--max-backups", type=int, required=True, help="Maximum number of backups to keep")
+        retention_parser = subparsers.add_parser("retention", help="Get or set the borg-style retention policy")
+        retention_parser.add_argument("--keep-within-days", type=int, default=None, help="Keep every version newer than N days")
+        retention_parser.add_argument("--keep-last", type=int, default=None, help="Keep the N newest versions")
+        retention_parser.add_argument("--keep-daily", type=int, default=None, help="Keep one version per day for N days")
+        retention_parser.add_argument("--keep-weekly", type=int, default=None, help="Keep one version per ISO week for N weeks")
+        retention_parser.add_argument("--keep-monthly", type=int, default=None, help="Keep one version per month for N months")
+        retention_parser.add_argument("--keep-yearly", type=int, default=None, help="Keep one version per year for N years")
         init_admin_parser = subparsers.add_parser("init-admin", help="Initialize admin user")
         init_admin_parser.add_argument("--username", required=True, help="Admin username")
 
     @staticmethod
     def handle_action(args):
-        if args.config_action == "get":
-            ConfigManager.get_config()
-        elif args.config_action == "set":
-            ConfigManager.set_config(args.max_backups)
+        if args.config_action == "retention":
+            ConfigManager.handle_retention(args)
         elif args.config_action == "init-admin":
             ConfigManager.init_admin(args.username)
 
     @staticmethod
-    def get_config():
-        url = f"{BASE_URL}/api/v1/config"
+    def handle_retention(args):
+        updates = {
+            "keepWithinDays": args.keep_within_days,
+            "keepLast": args.keep_last,
+            "keepDaily": args.keep_daily,
+            "keepWeekly": args.keep_weekly,
+            "keepMonthly": args.keep_monthly,
+            "keepYearly": args.keep_yearly,
+        }
+        updates = {key: value for key, value in updates.items() if value is not None}
+        if updates:
+            ConfigManager.set_retention(updates)
+        else:
+            ConfigManager.get_retention()
+
+    @staticmethod
+    def get_retention():
+        url = f"{BASE_URL}/api/v1/config/retention"
         headers = {
             "Authorization": get_auth_header()
         }
         response = requests.get(url, headers=headers)
         if response.status_code == 200:
-            config = response.json()
-            print(json.dumps(config, indent=2))
+            print(json.dumps(response.json(), indent=2))
         else:
-            print(f"Get config response: {response.status_code} - {response.text}")
+            print(f"Get retention response: {response.status_code} - {response.text}")
 
     @staticmethod
-    def set_config(max_backups):
-        url = f"{BASE_URL}/api/v1/config"
+    def set_retention(updates):
+        url = f"{BASE_URL}/api/v1/config/retention"
         headers = {
             "Authorization": get_auth_header(),
             "Content-Type": "application/json"
         }
-        data = {
-            "maxBackups": max_backups
-        }
-        response = requests.post(url, headers=headers, json=data)
-        print(f"Set config response: {response.status_code}")
+        response = requests.post(url, headers=headers, json=updates)
+        if response.status_code != 200:
+            print(f"Set retention response: {response.status_code}")
+            try:
+                print(json.dumps(response.json(), indent=2))
+            except ValueError:
+                print(response.text)
+            sys.exit(1)
+        print(f"Set retention response: {response.status_code}")
         print(json.dumps(response.json(), indent=2))
 
     @staticmethod

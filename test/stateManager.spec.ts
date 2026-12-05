@@ -11,7 +11,7 @@ describe('State Manager', () => {
         put: vi.fn(),
         get: vi.fn(),
         delete: vi.fn(),
-        list: vi.fn(),
+        list: vi.fn().mockResolvedValue({ objects: [], truncated: false }),
       } as any,
     } as Env;
   });
@@ -68,12 +68,11 @@ describe('State Manager', () => {
       expect(mockEnv.BUCKET.put).toHaveBeenCalledWith('test-project/test-state', stream);
     });
 
-    it('should rotate the current state into .1 before writing', async () => {
+    it('should copy the current state into an immutable history key before writing', async () => {
       mockEnv.DB = { prepare: vi.fn().mockReturnThis(), bind: vi.fn().mockReturnThis(), first: vi.fn().mockResolvedValue({ value: '3' }) } as any;
-      // oldest-delete + rotation gets() return null except the current state
       mockEnv.BUCKET.get.mockImplementation((key: string) =>
         key === 'test-project/test-state'
-          ? Promise.resolve({ body: 'current-body' })
+          ? Promise.resolve({ body: 'current-body', size: 12, etag: 'e1', httpMetadata: {}, customMetadata: {} })
           : Promise.resolve(null)
       );
       mockEnv.BUCKET.put.mockResolvedValue({});
@@ -81,8 +80,12 @@ describe('State Manager', () => {
 
       const response = await setState('test-project', 'test-state', '{"version": 5}', mockEnv);
       expect(response.status).toBe(200);
-      // current state copied to .1 backup
-      expect(mockEnv.BUCKET.put).toHaveBeenCalledWith('test-project/test-state.1', 'current-body');
+      const puts = (mockEnv.BUCKET.put as any).mock.calls as unknown[][];
+      const history = puts.filter(([key]) => /^test-project\/test-state\.history\/\d{8}T\d{9}Z$/.test(String(key)));
+      expect(history).toHaveLength(1);
+      expect(history[0][1]).toBe('current-body');
+      // No numbered copies any more.
+      expect(puts.some(([key]) => /\.\d+$/.test(String(key)))).toBe(false);
     });
 
     it('should return 500 when R2 put throws', async () => {
