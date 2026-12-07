@@ -26,6 +26,7 @@ The system is built using the following components:
 ### Terraform Operations
 
 - `GET /api/v1/states`: List all Terraform states
+- `GET /api/v1/states?detail=1`: List every object as `{"key", "etag", "size", "uploaded"}`, where `uploaded` is an ISO 8601 string. The detailed listing is built from the R2 list result only, one list operation per 1000 objects, so it reads no object bodies and fits the Workers Free CPU limit. Without `detail=1` the response stays a plain array of key strings. Both forms combine with `?project=<name>`, and a project user only sees its own project.
 - `GET /api/v1/states/:projectName/*`: Retrieve a state file
 - `POST /api/v1/states/:projectName/*`: Update a state file
 - `DELETE /api/v1/states/:projectName/*`: Delete a state file
@@ -34,6 +35,8 @@ The system is built using the following components:
 - `GET /api/v1/lock/:projectName/*`: Get lock information
 - `LOCK /api/v1/lock/:projectName/*`: Acquire a lock (alternative method)
 - `UNLOCK /api/v1/lock/:projectName/*`: Release a lock (alternative method)
+
+A successful state read (`GET /api/v1/states/:projectName/*`) sends `X-State-Etag` with the R2 etag of the exact object version whose bytes are in the body. A client that stores the bytes should record this header rather than an etag from an earlier listing, so a write that lands between the listing and the read cannot file one version's bytes under another version's etag.
 
 ### User Management
 
@@ -313,6 +316,8 @@ The `tsm-admin` CLI provides several commands for managing the Terraform State M
 3. State Management:
    - List states: `tsm-admin state list [--username <username>] [--project <project>]`
    - Download all states: `tsm-admin state download [--output <path>] [--server] [--project <project>]`. By default the CLI lists every state and downloads each one separately before writing the ZIP locally. This is the recommended mode for nightly backups, because every request reads only one state. With `--server` the CLI asks the Worker for one per-project ZIP at a time and merges them into a single local archive; on the Workers FREE plan a large project can still exceed the CPU limit, and that project is then reported as failed. `--project` limits either mode to one project. Use `--output` to choose the file (default `terraform_states_backup.zip`). A successful backup records a backup receipt on the server, which the history migration requires; if the receipt cannot be recorded the archive is kept but the command exits with code 1. The command also exits with code 1 if any state or project could not be downloaded.
+   - Incremental backup: `tsm-admin state backup --repo <dir> [--project <project>]`. This stores state bytes in a local content-addressed repository under `objects/<sha[:2]>/<sha256>` and writes one JSON snapshot under `snapshots/<YYYYMMDDTHHMMSSZ>-<NN>.json` for each run that changed something. It asks the server for the detailed listing and downloads only the `(key, etag)` versions the repository does not already have, so immutable history versions are fetched once. A run where nothing changed prints `Up to date` and writes nothing. Without `--project` it covers every listed state. A run without download failures records the backup receipt that the history migration requires; a receipt failure counts as one failure and is recorded in the snapshot, so the next run tries the receipt again without downloading anything. The command exits with code 1 if the listing fails, the server does not support `detail=1`, any state cannot be downloaded, or the receipt cannot be recorded.
+   - Export a snapshot: `tsm-admin state backup-export --repo <dir> --output <file.zip> [--snapshot <id>]`. This writes the newest snapshot, or the named one, as a ZIP with one entry per state key and a `MANIFEST.sha256`. It re-hashes every stored object and fails without writing the output if one is missing or does not match, so the ZIP has the same layout as `tsm-admin state download`. The export does not record a new receipt; the backup that created the snapshot already did.
    - Migrate legacy versions: `tsm-admin state migrate-history [--backup-output <path>] [--limit <1-1000>]`. This calls the admin migration endpoint until no covered legacy `.N` object remains. With `--backup-output` it first writes a full backup to that ZIP and records its receipt. It exits with code 1 if the backup fails, the server requires a backup, any key is not covered by the receipt, or any object could not be migrated.
 
 4. Debugging:

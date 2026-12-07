@@ -8,6 +8,7 @@ import time
 import urllib.parse
 import zipfile
 from contextlib import contextmanager
+from datetime import datetime, timezone
 
 import requests
 from .utils import BASE_URL, get_auth_header, debug_print, redact_headers
@@ -18,6 +19,11 @@ REQUEST_TIMEOUT = 120
 MAX_ATTEMPTS = 3
 # Consecutive rounds without progress before the history migration gives up.
 NO_PROGRESS_LIMIT = 3
+
+
+class _BackupExportError(Exception):
+    """A snapshot object is missing or does not match its recorded sha256."""
+
 
 class StateManager:
     @staticmethod
@@ -55,6 +61,41 @@ class StateManager:
             help="Limit the backup to one project",
         )
 
+        backup_parser = subparsers.add_parser(
+            "backup",
+            help="Incrementally back up Terraform states into a local repository",
+        )
+        backup_parser.add_argument(
+            "--repo",
+            required=True,
+            help="Backup repository directory",
+        )
+        backup_parser.add_argument(
+            "--project",
+            default=None,
+            help="Back up only one project",
+        )
+
+        backup_export_parser = subparsers.add_parser(
+            "backup-export",
+            help="Write a ZIP from a snapshot in a local backup repository",
+        )
+        backup_export_parser.add_argument(
+            "--repo",
+            required=True,
+            help="Backup repository directory",
+        )
+        backup_export_parser.add_argument(
+            "--output",
+            required=True,
+            help="Path for the ZIP",
+        )
+        backup_export_parser.add_argument(
+            "--snapshot",
+            default=None,
+            help="Snapshot id (default: the newest snapshot)",
+        )
+
         migrate_parser = subparsers.add_parser(
             "migrate-history",
             help="Migrate legacy .N version objects into immutable history keys",
@@ -89,6 +130,21 @@ class StateManager:
                 debug=args.debug,
             )
             if failures > 0:
+                sys.exit(1)
+        elif args.state_action == "backup":
+            if StateManager.backup_incremental(
+                repo=args.repo,
+                project=args.project,
+                debug=args.debug,
+            ) != 0:
+                sys.exit(1)
+        elif args.state_action == "backup-export":
+            if StateManager.export_backup(
+                repo=args.repo,
+                output=args.output,
+                snapshot=args.snapshot,
+                debug=args.debug,
+            ) != 0:
                 sys.exit(1)
         elif args.state_action == "migrate-history":
             if StateManager.migrate_history(
@@ -387,6 +443,58 @@ class StateManager:
         return keys, None
 
     @staticmethod
+    def _fetch_state(headers, key, debug=False):
+        """Fetch one state with the download retry rules.
+
+        Returns ``(body, etag, failure)``. Exactly one of ``body`` and
+        ``failure`` is None. ``etag`` is the X-State-Etag response header, or
+        None when the server did not send one.
+        """
+        state_url = f"{BASE_URL}/api/v1/states/{urllib.parse.quote(key, safe='/')}"
+        debug_print(f"Sending request to {state_url}", debug)
+        debug_print(f"Headers: {redact_headers(headers)}", debug)
+        body = None
+        etag = None
+        failure = None
+        for attempt in range(MAX_ATTEMPTS):
+            try:
+                state_response = requests.get(
+                    state_url, headers=headers, timeout=REQUEST_TIMEOUT
+                )
+            except requests.RequestException as error:
+                failure = f"{key}\t{error.__class__.__name__}"
+                retry = True
+            else:
+                debug_print(
+                    f"Response status code: {state_response.status_code}", debug
+                )
+                if state_response.status_code == 200:
+                    candidate = state_response.content
+                    try:
+                        json.loads(candidate)
+                    except (TypeError, ValueError):
+                        failure = f"{key}\tinvalid JSON"
+                        retry = True
+                    else:
+                        body = candidate
+                        response_headers = getattr(state_response, "headers", None)
+                        if response_headers is not None:
+                            etag = response_headers.get("X-State-Etag")
+                        retry = False
+                else:
+                    failure = f"{key}\tHTTP {state_response.status_code}"
+                    retry = 500 <= state_response.status_code < 600
+
+            if body is not None or not retry:
+                break
+            if attempt < MAX_ATTEMPTS - 1:
+                time.sleep(2 ** attempt)
+                debug_print(
+                    f"Retrying {key} after attempt {attempt + 1}", debug
+                )
+        return body, etag, failure
+
+    @staticmethod
     def _fetch_project_archive(headers, project, debug=False):
         """Fetch and validate one project ZIP, retrying transient failures."""
         url = f"{BASE_URL}/api/v1/backup/states"
@@ -537,45 +645,7 @@ class StateManager:
         stored_keys = []
         with StateManager._temp_archive(output) as archive:
             for key in keys:
-                state_url = f"{BASE_URL}/api/v1/states/{urllib.parse.quote(key, safe='/')}"
-                debug_print(f"Sending request to {state_url}", debug)
-                debug_print(f"Headers: {redact_headers(headers)}", debug)
-                body = None
-                failure = None
-                for attempt in range(MAX_ATTEMPTS):
-                    try:
-                        state_response = requests.get(
-                            state_url, headers=headers, timeout=REQUEST_TIMEOUT
-                        )
-                    except requests.RequestException as error:
-                        failure = f"{key}\t{error.__class__.__name__}"
-                        retry = True
-                    else:
-                        debug_print(
-                            f"Response status code: {state_response.status_code}", debug
-                        )
-                        if state_response.status_code == 200:
-                            candidate = state_response.content
-                            try:
-                                json.loads(candidate)
-                            except (TypeError, ValueError):
-                                failure = f"{key}\tinvalid JSON"
-                                retry = True
-                            else:
-                                body = candidate
-                                retry = False
-                        else:
-                            failure = f"{key}\tHTTP {state_response.status_code}"
-                            retry = 500 <= state_response.status_code < 600
-
-                    if body is not None or not retry:
-                        break
-                    if attempt < MAX_ATTEMPTS - 1:
-                        time.sleep(2 ** attempt)
-                        debug_print(
-                            f"Retrying {key} after attempt {attempt + 1}", debug
-                        )
-
+                body, _, failure = StateManager._fetch_state(headers, key, debug)
                 if body is None:
                     failures.append(failure)
                     debug_print(f"Failed to download {key}: {failure}", debug)
@@ -597,3 +667,315 @@ class StateManager:
             f"Backup written to {output}: {stored} state(s), {failure_count} failure(s)."
         )
         return failure_count
+
+    # ---- incremental repository -------------------------------------------
+
+    @staticmethod
+    def _write_atomic(path, data):
+        """Write bytes or text next to the target and replace it on success."""
+        directory = os.path.dirname(os.path.abspath(path))
+        os.makedirs(directory, exist_ok=True)
+        descriptor, temp_path = tempfile.mkstemp(dir=directory, prefix=".tsm-")
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(
+                    data if isinstance(data, bytes) else data.encode("utf-8")
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, path)
+        except BaseException:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            raise
+
+    @staticmethod
+    def _backup_object_path(repo, digest):
+        return os.path.join(repo, "objects", digest[:2], digest)
+
+    @staticmethod
+    def _store_object(repo, digest, body):
+        path = StateManager._backup_object_path(repo, digest)
+        if os.path.exists(path):
+            return
+        StateManager._write_atomic(path, body)
+
+    @staticmethod
+    def _load_snapshots(repo):
+        directory = os.path.join(repo, "snapshots")
+        if not os.path.isdir(directory):
+            return []
+        snapshots = []
+        for name in sorted(os.listdir(directory)):
+            if not name.endswith(".json"):
+                continue
+            try:
+                with open(os.path.join(directory, name), encoding="utf-8") as handle:
+                    payload = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            if isinstance(payload, dict):
+                snapshots.append(payload)
+        return snapshots
+
+    @staticmethod
+    def _latest_snapshot(snapshots, project):
+        for snapshot in reversed(snapshots):
+            if snapshot.get("project") == project:
+                return snapshot
+        return None
+
+    @staticmethod
+    def _known_versions(repo, snapshots):
+        """Map (key, etag) to the object metadata already stored by a snapshot."""
+        known = {}
+        for snapshot in snapshots:
+            states = snapshot.get("states")
+            if not isinstance(states, dict):
+                continue
+            for key, info in states.items():
+                if not isinstance(info, dict):
+                    continue
+                etag = info.get("etag")
+                digest = info.get("sha256")
+                if etag is None or not isinstance(digest, str):
+                    continue
+                if not os.path.isfile(StateManager._backup_object_path(repo, digest)):
+                    continue
+                known[(key, etag)] = {"sha256": digest, "size": info.get("size")}
+        return known
+
+    @staticmethod
+    def _snapshot_is_current(repo, snapshot, entries):
+        states = snapshot.get("states")
+        if not isinstance(states, dict) or snapshot.get("failures"):
+            return False
+        stored = set()
+        for key, info in states.items():
+            if not isinstance(info, dict):
+                return False
+            digest = info.get("sha256")
+            if not isinstance(digest, str):
+                return False
+            if not os.path.isfile(StateManager._backup_object_path(repo, digest)):
+                return False
+            stored.add((key, info.get("etag")))
+        listed = {(entry["key"], entry.get("etag")) for entry in entries}
+        return listed == stored
+
+    @staticmethod
+    def _next_snapshot_id(repo):
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        directory = os.path.join(repo, "snapshots")
+        counter = 0
+        while os.path.exists(os.path.join(directory, f"{stamp}-{counter:02d}.json")):
+            counter += 1
+        return f"{stamp}-{counter:02d}"
+
+    @staticmethod
+    def backup_incremental(repo, project=None, debug=False):
+        """Back up only state versions a local repository does not have yet.
+
+        The server listing carries every object's etag. A (key, etag) pair that
+        an existing snapshot already recorded is reused instead of downloaded,
+        so a run where nothing changed writes nothing at all.
+        """
+        repo = os.path.abspath(repo)
+        marker = os.path.join(repo, "tsm-backup.json")
+        if os.path.exists(repo) and not os.path.isdir(repo):
+            print(f"Error: {repo} is not a tsm backup repository.")
+            return 1
+        if os.path.isdir(repo) and os.listdir(repo):
+            if not os.path.isfile(marker):
+                print(
+                    f"Error: {repo} is not a tsm backup repository "
+                    "(tsm-backup.json is missing)."
+                )
+                return 1
+        else:
+            os.makedirs(repo, exist_ok=True)
+            StateManager._write_atomic(marker, json.dumps({"version": 1}) + "\n")
+
+        headers = {
+            "Authorization": get_auth_header()
+        }
+        url = f"{BASE_URL}/api/v1/states"
+        params = {"detail": "1"}
+        if project is not None:
+            params["project"] = project
+        debug_print(f"Sending request to {url}", debug)
+        debug_print(f"Headers: {redact_headers(headers)}", debug)
+        debug_print(f"Params: {params}", debug)
+        try:
+            response = requests.get(
+                url,
+                headers=headers,
+                params=params,
+                timeout=REQUEST_TIMEOUT,
+            )
+        except requests.RequestException as error:
+            print(f"Error listing states: {error.__class__.__name__}")
+            return 1
+        debug_print(f"Response status code: {response.status_code}", debug)
+        if response.status_code != 200:
+            print(f"Error listing states: {response.status_code}")
+            return 1
+        try:
+            entries = response.json()
+        except ValueError:
+            print("Error listing states: unexpected response")
+            return 1
+        if not isinstance(entries, list):
+            print("Error listing states: unexpected response")
+            return 1
+        if any(not isinstance(entry, dict) for entry in entries):
+            print(
+                "This tsm server does not support detailed state listings. "
+                "Please upgrade the tsm server to use incremental backups."
+            )
+            return 1
+        if any(not isinstance(entry.get("key"), str) for entry in entries):
+            print("Error listing states: unexpected response")
+            return 1
+        if project is not None:
+            prefix = f"{project}/"
+            entries = [entry for entry in entries if entry["key"].startswith(prefix)]
+
+        snapshots = StateManager._load_snapshots(repo)
+        latest = StateManager._latest_snapshot(snapshots, project)
+        if latest is not None and StateManager._snapshot_is_current(
+            repo, latest, entries
+        ):
+            print(f"Up to date: {len(entries)} state version(s) already stored.")
+            return 0
+
+        known = StateManager._known_versions(repo, snapshots)
+        states = {}
+        failures = []
+        downloaded = 0
+        reused = 0
+        for entry in entries:
+            key = entry["key"]
+            listed_etag = entry.get("etag")
+            known_info = None
+            if listed_etag is not None:
+                known_info = known.get((key, listed_etag))
+            if known_info is not None:
+                states[key] = {
+                    "etag": listed_etag,
+                    "sha256": known_info["sha256"],
+                    "size": known_info["size"],
+                }
+                reused += 1
+                continue
+
+            body, served_etag, failure = StateManager._fetch_state(
+                headers, key, debug
+            )
+            if body is None:
+                failures.append(failure)
+                debug_print(f"Failed to download {key}: {failure}", debug)
+                continue
+            digest = hashlib.sha256(body).hexdigest()
+            StateManager._store_object(repo, digest, body)
+            states[key] = {
+                "etag": served_etag,
+                "sha256": digest,
+                "size": len(body),
+            }
+            downloaded += 1
+
+        # Record the receipt before the snapshot, so a receipt that could not
+        # be recorded is a failure in the snapshot and the next run is not a
+        # no-op: it reuses every object and tries the receipt again.
+        if not failures and not StateManager._record_backup_receipt(
+            headers, states.keys(), debug
+        ):
+            failures.append("<backup receipt>\tnot recorded")
+
+        snapshot_id = StateManager._next_snapshot_id(repo)
+        snapshot = {
+            "version": 1,
+            "created": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "project": project,
+            "states": states,
+            "failures": failures,
+        }
+        snapshot_path = os.path.join(repo, "snapshots", f"{snapshot_id}.json")
+        StateManager._write_atomic(
+            snapshot_path, json.dumps(snapshot, indent=2, sort_keys=True) + "\n"
+        )
+
+        failure_count = len(failures)
+        print(
+            f"Backup {snapshot_id}: downloaded {downloaded}, reused {reused}, "
+            f"failures {failure_count}."
+        )
+        return failure_count
+
+    @staticmethod
+    def export_backup(repo, output, snapshot=None, debug=False):
+        """Write a ZIP from one snapshot, verifying every object's sha256."""
+        repo = os.path.abspath(repo)
+        snapshots_dir = os.path.join(repo, "snapshots")
+        if snapshot is not None:
+            snapshot_path = os.path.join(snapshots_dir, f"{snapshot}.json")
+        else:
+            if not os.path.isdir(snapshots_dir):
+                print(f"Error: no snapshots found in {repo}.")
+                return 1
+            names = sorted(
+                name
+                for name in os.listdir(snapshots_dir)
+                if name.endswith(".json")
+            )
+            if not names:
+                print(f"Error: no snapshots found in {repo}.")
+                return 1
+            snapshot_path = os.path.join(snapshots_dir, names[-1])
+        if not os.path.isfile(snapshot_path):
+            print(f"Error: snapshot {snapshot_path} was not found.")
+            return 1
+        try:
+            with open(snapshot_path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+        except (OSError, ValueError):
+            print(f"Error: snapshot {snapshot_path} is not valid JSON.")
+            return 1
+        states = payload.get("states") if isinstance(payload, dict) else None
+        if not isinstance(states, dict):
+            print(f"Error: snapshot {snapshot_path} has no states.")
+            return 1
+
+        if payload.get("failures"):
+            print(
+                f"Warning: snapshot {snapshot_path} is incomplete, "
+                f"{len(payload['failures'])} failure(s) were recorded when it was taken."
+            )
+        debug_print(f"Writing {output} from {snapshot_path}", debug)
+        try:
+            with StateManager._temp_archive(output) as archive:
+                manifest = []
+                for key in sorted(states):
+                    info = states[key]
+                    digest = info.get("sha256") if isinstance(info, dict) else None
+                    if not isinstance(digest, str):
+                        print(f"{key}: no sha256 recorded")
+                        raise _BackupExportError(key)
+                    object_file = StateManager._backup_object_path(repo, digest)
+                    try:
+                        with open(object_file, "rb") as handle:
+                            body = handle.read()
+                    except OSError:
+                        print(f"{key}: object file is missing")
+                        raise _BackupExportError(key)
+                    if hashlib.sha256(body).hexdigest() != digest:
+                        print(f"{key}: sha256 mismatch")
+                        raise _BackupExportError(key)
+                    archive.writestr(key, body)
+                    manifest.append(f"{digest}  {key}\n")
+                StateManager._finish_archive(archive, manifest, [])
+        except _BackupExportError:
+            return 1
+        print(f"Exported {len(states)} state(s) to {output}.")
+        return 0

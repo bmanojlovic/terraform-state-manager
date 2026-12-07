@@ -1,6 +1,7 @@
 import { Hono, Next } from 'hono';
 import { cors } from 'hono/cors';
 import { getState, setState, deleteState, listStates } from './stateManager';
+import type { StateDetail } from './stateManager';
 import {
 	getBackupReceipt,
 	isHistoryKey,
@@ -46,13 +47,21 @@ terraformGroup.get('/states', async (c: AuthContext) => {
 		if (project !== undefined && !isValidProjectName(project)) {
 			return c.json({ error: 'Invalid project name' }, 400);
 		}
+		const detail = c.req.query('detail') === '1';
 		const user = c.get('user');
-		const states = await listStates(c, project);
+		c.get('telemetry')?.count('tsm.states.list', 1, {
+			detail: detail ? 'yes' : 'no',
+			scope: project === undefined ? 'all' : 'project',
+		});
+		const states = await listStates(c, project, detail);
 		logger.debug('listStates result:', states);
 		if (user.project === 'all') {
 			return c.json(states);
+		} else if (detail) {
+			const filteredStates = (states as StateDetail[]).filter((state) => state.key.startsWith(`${user.project}/`));
+			return c.json(filteredStates);
 		} else {
-			const filteredStates = states.filter((state) => state.startsWith(`${user.project}/`));
+			const filteredStates = (states as string[]).filter((state) => state.startsWith(`${user.project}/`));
 			return c.json(filteredStates);
 		}
 	} catch (error) {

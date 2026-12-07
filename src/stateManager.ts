@@ -29,6 +29,13 @@ export interface GetStateOptions {
 	attempt?: number;
 }
 
+export interface StateDetail {
+	key: string;
+	etag: string;
+	size: number;
+	uploaded: string;
+}
+
 const MAX_READ_ATTEMPTS = 3;
 
 export interface SetStateOptions {
@@ -134,6 +141,12 @@ function missingKeyResponse(): Response {
 	});
 }
 
+// Name the exact R2 version whose bytes were served. A client can then record
+// the bytes under the right etag even if a write lands during the transfer.
+function stateEtagHeader(etag: string | undefined): Record<string, string> {
+	return etag ? { 'X-State-Etag': etag } : {};
+}
+
 const CHANGED = Symbol('changed');
 
 // The body read must return the same object version as the header read: a
@@ -179,7 +192,7 @@ function stateNotFoundResponse(): Response {
 // of a full R2ObjectBody. Buffer that single object and handle it here so the
 // streaming contract above does not depend on the range get being supported.
 async function getStateFromBufferedObject(
-	object: { body: ReadableStream | null },
+	object: { body: ReadableStream | null; etag?: string },
 	keyring: StateKeyring,
 	telemetry: TelemetryRecorder | undefined,
 	stateName: string,
@@ -202,6 +215,7 @@ async function getStateFromBufferedObject(
 			headers: {
 				'Content-Type': 'application/json',
 				'Content-Length': String(bytes.byteLength),
+				...stateEtagHeader(object.etag),
 			},
 		});
 	}
@@ -223,6 +237,7 @@ async function getStateFromBufferedObject(
 			headers: {
 				'Content-Type': 'application/json',
 				'Content-Length': String(plainBytes.byteLength),
+				...stateEtagHeader(object.etag),
 			},
 		});
 	} catch (error) {
@@ -354,6 +369,7 @@ async function readStateObject(
 			headers: {
 				'Content-Type': 'application/json',
 				'Content-Length': String(object.size),
+				'X-State-Etag': object.etag,
 			},
 		});
 	}
@@ -437,6 +453,7 @@ async function readStateObject(
 		headers: {
 			'Content-Type': 'application/json',
 			'Content-Length': String(plainLength),
+			'X-State-Etag': object.etag,
 		},
 	});
 }
@@ -486,7 +503,13 @@ export async function getState(
 
 // Function to list Terraform state files. A project narrows the R2 listing to
 // its prefix on every page, so a prefix-sharing neighbour is never included.
-export async function listStates(c: AuthContext, project?: string): Promise<string[]> {
+// With detail the response is built from the list result alone (no per-object
+// get or head), so it stays inside the Workers Free CPU budget.
+export async function listStates(
+	c: AuthContext,
+	project?: string,
+	detail = false,
+): Promise<string[] | StateDetail[]> {
 	logger.debug(`Debug: Listing states`);
 	try {
 		if (!c.env.BUCKET) {
@@ -494,19 +517,31 @@ export async function listStates(c: AuthContext, project?: string): Promise<stri
 			throw new Error('Internal server error: BUCKET is undefined');
 		}
 		const states: string[] = [];
+		const details: StateDetail[] = [];
 		let cursor: string | undefined;
 		do {
 			let options: R2ListOptions | undefined;
 			if (project !== undefined) options = { prefix: `${project}/` };
 			if (cursor) options = { ...(options ?? {}), cursor };
 			const objects = await c.env.BUCKET.list(options);
-			for (const object of objects.objects) states.push(object.key);
+			for (const object of objects.objects) {
+				if (detail) {
+					details.push({
+						key: object.key,
+						etag: object.etag,
+						size: object.size,
+						uploaded: object.uploaded.toISOString(),
+					});
+				} else {
+					states.push(object.key);
+				}
+			}
 			cursor = objects.truncated ? objects.cursor : undefined;
 		} while (cursor);
 
 		logger.debug(`Debug: Successfully listed objects from R2 bucket`);
-		logger.debug(`Debug: Found ${states.length} states`);
-		return states;
+		logger.debug(`Debug: Found ${detail ? details.length : states.length} states`);
+		return detail ? details : states;
 	} catch (error) {
 		logger.error(`Error listing states:`, error);
 		throw error;
