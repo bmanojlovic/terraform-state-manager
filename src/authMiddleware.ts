@@ -10,6 +10,50 @@ async function handleUnauthorized(c: AuthContext, message: string): Promise<Resp
 	return c.json({ error: 'Unauthorized' }, 401);
 }
 
+// PBKDF2 (100k iterations) costs tens of ms of CPU, and terraform sends several
+// Basic-auth requests per run, so a burst of runs exceeded the Workers CPU limit.
+// Successful checks are remembered per isolate for a short time. The key covers the
+// stored hash, so a password change or a deleted user takes effect on the next
+// request (the D1 lookup still runs every time); only the digest is kept, never the
+// password.
+const PASSWORD_CACHE_TTL_MS = 5 * 60 * 1000;
+const PASSWORD_CACHE_MAX = 256;
+const passwordCache = new Map<string, number>();
+
+async function passwordCacheKey(username: string, password: string, storedHash: string): Promise<string> {
+	const data = new TextEncoder().encode(`${username}\u0000${password}\u0000${storedHash}`);
+	const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+	return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function checkPassword(c: AuthContext, username: string, password: string, storedHash: string): Promise<boolean> {
+	const key = await passwordCacheKey(username, password, storedHash);
+	const now = Date.now();
+	const expires = passwordCache.get(key);
+	if (expires !== undefined && expires > now) {
+		c.get('telemetry')?.count('tsm.auth.password_checks', 1, { cache: 'hit', outcome: 'ok' });
+		return true;
+	}
+	if (expires !== undefined) passwordCache.delete(key);
+
+	const started = now;
+	const ok = await verifyPassword(password, storedHash);
+	c.get('telemetry')?.count('tsm.auth.password_checks', 1, { cache: 'miss', outcome: ok ? 'ok' : 'fail' });
+	c.get('telemetry')?.duration('tsm.auth.pbkdf2.duration_ms', Date.now() - started, { outcome: ok ? 'ok' : 'fail' });
+	if (ok) {
+		if (passwordCache.size >= PASSWORD_CACHE_MAX) {
+			const oldest = passwordCache.keys().next().value;
+			if (oldest !== undefined) passwordCache.delete(oldest);
+		}
+		passwordCache.set(key, now + PASSWORD_CACHE_TTL_MS);
+	}
+	return ok;
+}
+
+export function clearPasswordCacheForTesting(): void {
+	passwordCache.clear();
+}
+
 // Single place that checks a "Bearer <token>" header against the AUTH_TOKEN secret.
 async function digestToken(token: string): Promise<Uint8Array> {
 	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
@@ -57,7 +101,7 @@ export async function combinedAuth(c: AuthContext, next: Next) {
 				.bind(username)
 				.first<{ username: string; password: string; project: string; role: string }>();
 
-			if (!user || !(await verifyPassword(password, user.password))) {
+			if (!user || !(await checkPassword(c, username, password, user.password))) {
 				return handleUnauthorized(c, `Authentication failed for user: ${username}`);
 			}
 
