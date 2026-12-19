@@ -36,10 +36,9 @@ async function checkPassword(c: AuthContext, username: string, password: string,
 	}
 	if (expires !== undefined) passwordCache.delete(key);
 
-	const started = now;
+	// No duration metric: the Workers clock does not advance during CPU work.
 	const ok = await verifyPassword(password, storedHash);
 	c.get('telemetry')?.count('tsm.auth.password_checks', 1, { cache: 'miss', outcome: ok ? 'ok' : 'fail' });
-	c.get('telemetry')?.duration('tsm.auth.pbkdf2.duration_ms', Date.now() - started, { outcome: ok ? 'ok' : 'fail' });
 	if (ok) {
 		if (passwordCache.size >= PASSWORD_CACHE_MAX) {
 			const oldest = passwordCache.keys().next().value;

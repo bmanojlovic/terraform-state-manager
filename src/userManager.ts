@@ -1,5 +1,5 @@
 import { Env, AuthContext, isAdmin } from './types';
-import { hashPassword } from './utils';
+import { hashPassword, isValidProjectName } from './utils';
 import { logger } from './logger';
 
 // The existing CLI, README and tests use developer for normal project users.
@@ -7,6 +7,17 @@ const ALLOWED_ROLES = new Set(['admin', 'user', 'developer']);
 
 const isNonEmptyString = (value: unknown): value is string =>
 	typeof value === 'string' && value.trim() !== '';
+
+// Why a project/role pair cannot be assigned, or null. The project is one path
+// segment that cannot reach the history namespace of another project's keys
+// (a project "x.history" would sit under the history prefix of a state "x").
+// "all" is the admin marker: for any other role it would read like global access.
+function assignmentError(project: string, role: string): string | null {
+	if (!ALLOWED_ROLES.has(role)) return 'Invalid role';
+	if (!isValidProjectName(project) || project.includes('.history')) return 'Invalid project name';
+	if (project === 'all' && role !== 'admin') return 'Project "all" requires role admin';
+	return null;
+}
 
 // Helper functions
 async function checkUserExists(env: Env, username: string): Promise<boolean> {
@@ -62,8 +73,9 @@ export async function addUser(c: AuthContext) {
 		) {
 			return c.json({ error: 'Missing required fields' }, 400);
 		}
-		if (!ALLOWED_ROLES.has(role)) {
-			return c.json({ error: 'Invalid role' }, 400);
+		const invalid = assignmentError(project, role);
+		if (invalid) {
+			return c.json({ error: invalid }, 400);
 		}
 
 		if (await checkUserExists(c.env, username)) {
@@ -89,10 +101,22 @@ export async function addUser(c: AuthContext) {
 export async function updateUser(c: AuthContext) {
 	const currentUser = c.get('user');
 	const username = c.req.param('username');
-	const { password, project, role } = await c.req.json();
+	let body: unknown;
+	try {
+		body = await c.req.json();
+	} catch {
+		return c.json({ error: 'Invalid JSON body' }, 400);
+	}
+	const { password, project, role } = (body ?? {}) as Record<string, unknown>;
 
 	if (!isAdmin(currentUser) && currentUser.username !== username) {
 		return c.json({ error: 'Unauthorized' }, 403);
+	}
+	if (password !== undefined && typeof password !== 'string') {
+		return c.json({ error: 'Invalid password' }, 400);
+	}
+	if ((project !== undefined && typeof project !== 'string') || (role !== undefined && typeof role !== 'string')) {
+		return c.json({ error: 'Invalid project or role' }, 400);
 	}
 
 	const updates = [];
@@ -101,13 +125,27 @@ export async function updateUser(c: AuthContext) {
 		updates.push('password = ?');
 		binds.push(await hashPassword(password));
 	}
-	if (project && isAdmin(currentUser)) {
-		updates.push('project = ?');
-		binds.push(project);
-	}
-	if (role && isAdmin(currentUser)) {
-		updates.push('role = ?');
-		binds.push(role);
+	if ((project || role) && isAdmin(currentUser)) {
+		// Validate the pair the user ends up with, so demoting the init admin
+		// (project "all") without moving it to a project is refused.
+		const existing = await c.env.DB.prepare('SELECT project, role FROM auth WHERE username = ?')
+			.bind(username)
+			.first<{ project: string; role: string }>();
+		if (!existing) {
+			return c.json({ error: 'User not found' }, 404);
+		}
+		const invalid = assignmentError(project || existing.project, role || existing.role);
+		if (invalid) {
+			return c.json({ error: invalid }, 400);
+		}
+		if (project) {
+			updates.push('project = ?');
+			binds.push(project);
+		}
+		if (role) {
+			updates.push('role = ?');
+			binds.push(role);
+		}
 	}
 	if (updates.length === 0) {
 		return c.json({ error: 'No updates provided' }, 400);

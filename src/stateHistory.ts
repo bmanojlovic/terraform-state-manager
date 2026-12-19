@@ -127,8 +127,10 @@ export function parseLegacyVersionKey(key: string): LegacyVersionKey | null {
 }
 
 // A path reserved for history objects (the routes reject writes and deletes).
+// Pass the sanitised key: a raw path can spell the separator as a backslash.
+// A key ending in ".history" is reserved too, it names a history directory.
 export function isHistoryKey(key: string): boolean {
-	return key.includes(HISTORY_DIRECTORY);
+	return key.includes(HISTORY_DIRECTORY) || key.endsWith(HISTORY_DIRECTORY.slice(0, -1));
 }
 
 export function recordHistoryOp(

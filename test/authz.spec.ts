@@ -793,3 +793,118 @@ describe('G. User management', () => {
 		}
 	});
 });
+
+describe('S. Security review fixes', () => {
+	const ADMIN = () => bearer(ADMIN_TOKEN);
+	const ALICE = () => basic('alice', 'alice-pw');
+	const HIST = 'alpha/terraform.tfstate.history/20261205T112233123Z';
+
+	it('S1: a backslash spelling of the history directory cannot write or delete history', async () => {
+		await BUCKET.put(HIST, 'genuine');
+		const path = '/api/v1/states/alpha/terraform.tfstate.history%5C20261205T112233123Z';
+		const post = await call('POST', path, { auth: ALICE(), body: '{"forged":true}' });
+		expect(post.status).toBe(400);
+		const del = await call('DELETE', path, { auth: ALICE() });
+		expect(del.status).toBe(400);
+		expect(await r2Text(HIST)).toBe('genuine');
+	});
+
+	it('S2: a state path ending in .history is reserved for writes', async () => {
+		const res = await call('POST', '/api/v1/states/alpha/terraform.tfstate.history', { auth: ALICE(), body: '{}' });
+		expect(res.status).toBe(400);
+		expect(await r2Text('alpha/terraform.tfstate.history')).toBeNull();
+	});
+
+	it('S3: an empty state path is rejected and never touches a sibling project', async () => {
+		await BUCKET.put('alpha.history/x.tfstate', 'sibling');
+		for (const path of ['/api/v1/states/alpha/', '/api/v1/states/alpha/..%5C', '/api/v1/states/alpha/.']) {
+			for (const method of ['GET', 'POST', 'DELETE']) {
+				const res = await call(method, path, { auth: ALICE(), body: method === 'POST' ? '{}' : undefined });
+				expect(res.status, `${method} ${path}`).toBe(400);
+			}
+		}
+		const lock = await call('LOCK', '/api/v1/lock/alpha/', { auth: ALICE(), body: { ID: 'x' } });
+		expect(lock.status).toBe(400);
+		expect(await countRows('locks')).toBe(0);
+		expect(await r2Text('alpha.history/x.tfstate')).toBe('sibling');
+		expect(await r2Text('alpha')).toBeNull();
+	});
+
+	it('S4: reading own history is still allowed (read-only guard is only for writes)', async () => {
+		await BUCKET.put(HIST, '{"v":1}');
+		const res = await call('GET', `/api/v1/states/${HIST}`, { auth: ALICE() });
+		expect(res.status).toBe(200);
+	});
+
+	it('S5: a non-admin bound to project "all" does not get the global listing', async () => {
+		const hashed = await hashPassword('carol-pw');
+		await DB.prepare('INSERT INTO auth (username, password, project, role) VALUES (?, ?, ?, ?)')
+			.bind('carol', hashed, 'all', 'developer')
+			.run();
+		for (const q of ['', '?detail=1']) {
+			const res = await call('GET', `/api/v1/states${q}`, { auth: basic('carol', 'carol-pw') });
+			expect(res.status).toBe(200);
+			expect(await res.json()).toEqual([]);
+		}
+	});
+
+	it('S6: an admin user bound to one project still gets the global listing', async () => {
+		const hashed = await hashPassword('dave-pw');
+		await DB.prepare('INSERT INTO auth (username, password, project, role) VALUES (?, ?, ?, ?)')
+			.bind('dave', hashed, 'alpha', 'admin')
+			.run();
+		const res = await call('GET', '/api/v1/states', { auth: basic('dave', 'dave-pw') });
+		const keys = (await res.json()) as string[];
+		expect(keys).toContain('beta/terraform.tfstate');
+	});
+
+	it('S7: creating a user rejects project "all" for a non-admin and history-like project names', async () => {
+		const bad: Array<[string, string]> = [
+			['all', 'developer'],
+			['all', 'user'],
+			['x.history', 'user'],
+			['a/b', 'user'],
+			['..', 'user'],
+		];
+		for (const [project, role] of bad) {
+			const res = await call('POST', '/api/v1/users', {
+				auth: ADMIN(),
+				body: { username: `u-${role}-${project.length}`, password: 'pw', project, role },
+			});
+			expect(res.status, `${project}/${role}`).toBe(400);
+		}
+		expect(await countRows('auth')).toBe(SEED_USERS.length);
+		const ok = await call('POST', '/api/v1/users', { auth: ADMIN(), body: { username: 'erin', password: 'pw', project: 'all', role: 'admin' } });
+		expect(ok.status).toBe(201);
+	});
+
+	it('S8: updating a user validates role and the resulting project/role pair', async () => {
+		const badRole = await call('PUT', '/api/v1/users/alice', { auth: ADMIN(), body: { role: 'superuser' } });
+		expect(badRole.status).toBe(400);
+		const demoteRoot = await call('PUT', '/api/v1/users/root', { auth: ADMIN(), body: { role: 'developer' } });
+		expect(demoteRoot.status).toBe(400);
+		const toAll = await call('PUT', '/api/v1/users/alice', { auth: ADMIN(), body: { project: 'all' } });
+		expect(toAll.status).toBe(400);
+		const toHistory = await call('PUT', '/api/v1/users/alice', { auth: ADMIN(), body: { project: 'beta.history' } });
+		expect(toHistory.status).toBe(400);
+		expect(await rowFor('auth', 'username', 'alice')).toMatchObject({ project: 'alpha', role: 'user' });
+		expect(await rowFor('auth', 'username', 'root')).toMatchObject({ project: 'all', role: 'admin' });
+
+		const moveAndDemote = await call('PUT', '/api/v1/users/root', { auth: ADMIN(), body: { role: 'developer', project: 'beta' } });
+		expect(moveAndDemote.status).toBe(200);
+		expect(await rowFor('auth', 'username', 'root')).toMatchObject({ project: 'beta', role: 'developer' });
+
+		const missing = await call('PUT', '/api/v1/users/nobody', { auth: ADMIN(), body: { role: 'user' } });
+		expect(missing.status).toBe(404);
+		const notJson = await call('PUT', '/api/v1/users/alice', { auth: ADMIN(), body: 'not json' });
+		expect(notJson.status).toBe(400);
+	});
+
+	it('S9: a non-admin can still change only their own password', async () => {
+		const res = await call('PUT', '/api/v1/users/alice', { auth: ALICE(), body: { password: 'new-pw', role: 'admin', project: 'beta' } });
+		expect(res.status).toBe(200);
+		expect(await rowFor('auth', 'username', 'alice')).toMatchObject({ project: 'alpha', role: 'user' });
+		const again = await call('GET', '/api/v1/states/alpha/terraform.tfstate', { auth: basic('alice', 'new-pw') });
+		expect(again.status).toBe(200);
+	});
+});

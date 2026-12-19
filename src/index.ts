@@ -14,9 +14,9 @@ import { acquireLock, releaseLock, getLockInfo } from './lockManager';
 import { projectAuth, combinedAuth, adminOnly, requireBootstrapToken } from './authMiddleware';
 import { listUsers, addUser, updateUser, deleteUser, initAdminUser } from './userManager';
 import { getRetention, parseRetentionUpdate, setRetention } from './configManager';
-import { Env, AuthContext } from './types';
+import { Env, AuthContext, isAdmin } from './types';
 import { logger } from './logger';
-import { isValidProjectName } from './utils';
+import { isValidProjectName, sanitizePath } from './utils';
 import { telemetryMiddleware } from './telemetry';
 
 const app = new Hono<{ Bindings: Env }>();
@@ -39,6 +39,21 @@ const getProjectAndStatePath = (c: AuthContext, prefix: string) => {
 	return { projectName, statePath };
 };
 
+// Rejects a state or lock path that storage cannot use safely. Checked on the
+// sanitised key, the one storage actually uses (sanitizePath turns "\\" into "/"
+// and drops "." and ".."). An empty path would make the key the bare project name,
+// a prefix of sibling projects such as "<project>.history"; writes and deletes may
+// never touch the worker-only history namespace.
+const rejectStatePath = (c: AuthContext, projectName: string, statePath: string, write: boolean): Response | null => {
+	if (sanitizePath(statePath) === '') {
+		return c.json({ error: 'Invalid state path' }, 400);
+	}
+	if (write && isHistoryKey(sanitizePath(`${projectName}/${statePath}`))) {
+		return c.json({ error: 'Reserved state path' }, 400);
+	}
+	return null;
+};
+
 // Terraform state routes
 terraformGroup.get('/states', async (c: AuthContext) => {
 	logger.debug('Entering /states route handler');
@@ -55,7 +70,9 @@ terraformGroup.get('/states', async (c: AuthContext) => {
 		});
 		const states = await listStates(c, project, detail);
 		logger.debug('listStates result:', states);
-		if (user.project === 'all') {
+		// Scope by role, like projectAuth does; the project string "all" alone
+		// grants nothing.
+		if (isAdmin(user)) {
 			return c.json(states);
 		} else if (detail) {
 			const filteredStates = (states as StateDetail[]).filter((state) => state.key.startsWith(`${user.project}/`));
@@ -72,6 +89,8 @@ terraformGroup.get('/states', async (c: AuthContext) => {
 
 terraformGroup.get('/states/:projectName/*', async (c: AuthContext) => {
 	const { projectName, statePath } = getProjectAndStatePath(c, 'states');
+	const rejected = rejectStatePath(c, projectName, statePath, false);
+	if (rejected) return rejected;
 	logger.debug(`Getting state for project: ${projectName}, state path: ${statePath}`);
 	return await getState(projectName, statePath, c.env, { telemetry: c.get('telemetry') });
 });
@@ -80,9 +99,8 @@ terraformGroup.post('/states/:projectName/*', async (c: AuthContext) => {
 	const { projectName, statePath } = getProjectAndStatePath(c, 'states');
 	// The history namespace is written by the worker only. Reject before the
 	// request body is read or any object is touched.
-	if (isHistoryKey(`${projectName}/${statePath}`)) {
-		return c.json({ error: 'Reserved state path' }, 400);
-	}
+	const rejected = rejectStatePath(c, projectName, statePath, true);
+	if (rejected) return rejected;
 	// Stream the request body straight to R2 instead of buffering with .text().
 	return await setState(projectName, statePath, c.req.raw.body, c.env, {
 		telemetry: c.get('telemetry'),
@@ -92,15 +110,16 @@ terraformGroup.post('/states/:projectName/*', async (c: AuthContext) => {
 
 terraformGroup.delete('/states/:projectName/*', async (c: AuthContext) => {
 	const { projectName, statePath } = getProjectAndStatePath(c, 'states');
-	if (isHistoryKey(`${projectName}/${statePath}`)) {
-		return c.json({ error: 'Reserved state path' }, 400);
-	}
+	const rejected = rejectStatePath(c, projectName, statePath, true);
+	if (rejected) return rejected;
 	return await deleteState(projectName, statePath, c.env);
 });
 
 // Lock routes
 const handleLock = async (c: AuthContext, action: 'acquire' | 'release') => {
 	const { projectName, statePath } = getProjectAndStatePath(c, 'lock');
+	const rejected = rejectStatePath(c, projectName, statePath, false);
+	if (rejected) return rejected;
 	logger.debug(`${action === 'acquire' ? 'Acquiring' : 'Releasing'} lock for project: ${projectName}, state path: ${statePath}`);
 	let body;
 	try {
@@ -118,6 +137,8 @@ terraformGroup.post('/lock/:projectName/*', (c: AuthContext) => handleLock(c, 'a
 terraformGroup.delete('/lock/:projectName/*', (c: AuthContext) => handleLock(c, 'release'));
 terraformGroup.get('/lock/:projectName/*', async (c: AuthContext) => {
 	const { projectName, statePath } = getProjectAndStatePath(c, 'lock');
+	const rejected = rejectStatePath(c, projectName, statePath, false);
+	if (rejected) return rejected;
 	logger.debug(`Getting lock info for project: ${projectName}, state path: ${statePath}`);
 	return await getLockInfo(projectName, statePath, c.env);
 });
@@ -133,6 +154,8 @@ terraformGroup.on(['LOCK', 'UNLOCK'], '/lock/:projectName/*', async (c: AuthCont
 const handleUnlockAlias = async (c: AuthContext) => {
 	const projectName = c.req.param('projectName') ?? '';
 	const statePath = c.req.path.split(`/unlock/${projectName}/`)[1] ?? '';
+	const rejected = rejectStatePath(c, projectName, statePath, false);
+	if (rejected) return rejected;
 	logger.debug(`Releasing lock via /unlock/ alias for project: ${projectName}, state path: ${statePath}`);
 	let body;
 	try {
